@@ -1,0 +1,494 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+env:
+  RUST_IMAGE: docker.io/library/rust:1.99.1
+  MSRV: '1.91.1'
+
+jobs:
+  fmt:
+    name: Format (rustfmt)
+    runs-on: [self-hosted, build]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check rustfmt
+        run: |
+          docker run --rm \
+            -e CARGO_TERM_COLOR=always \
+            -e CARGO_TARGET_DIR=/tmp/target \
+            -v "$PWD:/src:ro" \
+            -w /src \
+            "${RUST_IMAGE}" \
+            bash -ec '
+              rustup component add rustfmt
+              cargo fmt --all --check
+            '
+
+  clippy:
+    name: Lint (clippy)
+    runs-on: [self-hosted, build]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run clippy
+        run: |
+          docker run --rm \
+            -e CARGO_TERM_COLOR=always \
+            -e CARGO_INCREMENTAL=0 \
+            -e CARGO_PROFILE_DEV_DEBUG=0 \
+            -e CARGO_TARGET_DIR=/tmp/target \
+            -v "$PWD:/src:ro" \
+            -w /src \
+            "${RUST_IMAGE}" \
+            bash -ec '
+              rustup component add clippy
+              cargo clippy --workspace --all-targets --all-features -- -D warnings
+            '
+
+  rustdoc:
+    name: Docs (rustdoc)
+    runs-on: [self-hosted, build]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build workspace docs
+        run: |
+          docker run --rm \
+            -e CARGO_TERM_COLOR=always \
+            -e CARGO_TARGET_DIR=/tmp/target \
+            -e RUSTDOCFLAGS="-D warnings" \
+            -v "$PWD:/src:ro" \
+            -w /src \
+            "${RUST_IMAGE}" \
+            cargo doc --workspace --no-deps --all-features
+
+  package-shape:
+    name: Verify crate package shape
+    runs-on: [self-hosted, build]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check packaged file lists
+        run: |
+          docker run --rm \
+            -e CARGO_TARGET_DIR=/tmp/target \
+            -v "$PWD:/src:ro" \
+            -w /src \
+            "${RUST_IMAGE}" \
+            bash -ec '
+              cargo package --list -p westyx-nexus > /tmp/packaged.txt
+              cat /tmp/packaged.txt
+              for forbidden in CLAUDE.md .github/workflows/ci.yml .gitignore .cargo/config.toml; do
+                if grep -qx "$forbidden" /tmp/packaged.txt; then
+                  echo "ERROR: $forbidden would be published to crates.io (westyx-nexus)"
+                  exit 1
+                fi
+              done
+              for required in README.md LICENSE CHANGELOG.md src/lib.rs; do
+                if ! grep -qx "$required" /tmp/packaged.txt; then
+                  echo "ERROR: $required is missing from the published package (westyx-nexus)"
+                  exit 1
+                fi
+              done
+
+              cargo package --list -p westyx-nexus-openfeature > /tmp/packaged-openfeature.txt
+              cat /tmp/packaged-openfeature.txt
+              for forbidden in CLAUDE.md .github/workflows/ci.yml .gitignore .cargo/config.toml; do
+                if grep -qx "$forbidden" /tmp/packaged-openfeature.txt; then
+                  echo "ERROR: $forbidden would be published to crates.io (westyx-nexus-openfeature)"
+                  exit 1
+                fi
+              done
+              for required in README.md LICENSE src/lib.rs src/targeting.rs; do
+                if ! grep -qx "$required" /tmp/packaged-openfeature.txt; then
+                  echo "ERROR: $required is missing from the published package (westyx-nexus-openfeature)"
+                  exit 1
+                fi
+              done
+            '
+
+  audit:
+    name: Security audit (cargo-audit)
+    runs-on: [self-hosted, build]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run cargo audit
+        run: |
+          docker run --rm \
+            -e CARGO_TERM_COLOR=always \
+            -e CARGO_TARGET_DIR=/tmp/target \
+            -v "$PWD:/src:ro" \
+            -w /src \
+            "${RUST_IMAGE}" \
+            bash -ec '
+              cargo install cargo-audit --locked --version =0.23.0
+              cargo audit
+            '
+
+  deny:
+    name: Policy check (cargo-deny)
+    runs-on: [self-hosted, build]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run cargo deny
+        run: |
+          docker run --rm \
+            -e CARGO_TERM_COLOR=always \
+            -e CARGO_TARGET_DIR=/tmp/target \
+            -v "$PWD:/src:ro" \
+            -w /src \
+            "${RUST_IMAGE}" \
+            bash -ec '
+              cargo install cargo-deny --locked --version =0.22.1
+              cargo deny check
+            '
+
+  semver:
+    name: Semver check (cargo-semver-checks)
+    runs-on: [self-hosted, build]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run cargo semver-checks
+        run: |
+          docker run --rm \
+            -e CARGO_TERM_COLOR=always \
+            -e CARGO_TARGET_DIR=/tmp/target \
+            -v "$PWD:/src:ro" \
+            -w /src \
+            "${RUST_IMAGE}" \
+            bash -ec '
+              cargo install cargo-semver-checks --locked --version =0.51.0
+              cargo semver-checks check-release
+            '
+
+  trivy:
+    name: Trivy filesystem scan
+    runs-on: [self-hosted, build]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run Trivy scan
+        run: |
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e TRIVY_CACHE_DIR=/tmp/trivy-cache \
+            -v "$PWD:/src:ro" \
+            -w /src \
+            docker.io/aquasec/trivy:0.76.2 \
+            fs --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed .
+
+  test:
+    name: Test workspace (all feature sets)
+    runs-on: [self-hosted, build]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run cargo test matrix
+        run: |
+          docker run --rm \
+            -e CARGO_TERM_COLOR=always \
+            -e CARGO_INCREMENTAL=0 \
+            -e CARGO_PROFILE_TEST_DEBUG=0 \
+            -e CARGO_PROFILE_DEV_DEBUG=0 \
+            -e CARGO_TARGET_DIR=/tmp/target \
+            -v "$PWD:/src:ro" \
+            -w /src \
+            "${RUST_IMAGE}" \
+            bash -ec '
+              cargo test --workspace
+              cargo test --workspace --features blocking
+              cargo check --workspace --all-targets --features aws-iam
+              cargo test --workspace --all-features
+            '
+
+  msrv:
+    name: MSRV (1.91.1)
+    needs: [test]
+    runs-on: [self-hosted, build]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test on MSRV toolchain
+        run: |
+          docker run --rm \
+            -e CARGO_TERM_COLOR=always \
+            -e CARGO_INCREMENTAL=0 \
+            -e CARGO_PROFILE_TEST_DEBUG=0 \
+            -e CARGO_PROFILE_DEV_DEBUG=0 \
+            -e CARGO_TARGET_DIR=/tmp/target \
+            -e MSRV="${MSRV}" \
+            -v "$PWD:/src:ro" \
+            -w /src \
+            "${RUST_IMAGE}" \
+            bash -ec '
+              rustup toolchain install "$MSRV" --profile minimal --no-self-update
+              cargo +"$MSRV" --version
+              cargo +"$MSRV" test --workspace --all-features
+            '
+
+  floor:
+    name: Minimal dependency versions (MSRV)
+    needs: [msrv]
+    runs-on: [self-hosted, build]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test with -Z minimal-versions
+        run: |
+          docker run --rm \
+            -e CARGO_TERM_COLOR=always \
+            -e CARGO_INCREMENTAL=0 \
+            -e CARGO_PROFILE_TEST_DEBUG=0 \
+            -e CARGO_PROFILE_DEV_DEBUG=0 \
+            -e CARGO_TARGET_DIR=/tmp/target \
+            -e MSRV="${MSRV}" \
+            -v "$PWD:/src:ro" \
+            "${RUST_IMAGE}" \
+            bash -ec '
+              cp -a /src /tmp/work
+              cd /tmp/work
+              rustup toolchain install nightly --profile minimal --no-self-update
+              rustup toolchain install "$MSRV" --profile minimal --no-self-update
+              cargo +nightly -Z minimal-versions generate-lockfile
+              cargo +"$MSRV" test --workspace --locked
+              cargo +"$MSRV" test --workspace --locked --features blocking
+              cargo +"$MSRV" check --workspace --all-targets --locked --features aws-iam
+              cargo +"$MSRV" test --workspace --locked --all-features
+            '
+
+  coverage:
+    name: Coverage (llvm-cov)
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: [floor]
+    runs-on: [self-hosted, build]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Generate LCOV coverage
+        run: |
+          HOST_UID="$(id -u)"
+          HOST_GID="$(id -g)"
+          docker run --rm \
+            -e CARGO_TERM_COLOR=always \
+            -e CARGO_INCREMENTAL=0 \
+            -e CARGO_TARGET_DIR=/tmp/target \
+            -e HOST_UID="$HOST_UID" \
+            -e HOST_GID="$HOST_GID" \
+            -v "$PWD:/src" \
+            -w /src \
+            "${RUST_IMAGE}" \
+            bash -ec '
+              rustup component add llvm-tools-preview
+              cargo install cargo-llvm-cov --locked --version =0.9.2
+              cargo llvm-cov --workspace --all-features --no-report
+              cargo llvm-cov report --lcov --output-path /src/lcov.info
+              cargo llvm-cov report --summary-only
+              chown "${HOST_UID}:${HOST_GID}" /src/lcov.info
+            '
+      - name: Upload LCOV artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-coverage
+          path: lcov.info
+          retention-days: 1
+
+  sonarqube-check:
+    name: SonarQube Quality Gate
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: [coverage]
+    runs-on: [self-hosted, build]
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          name: rust-coverage
+      - name: Run sonar-scanner in Podman container
+        env:
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          set -eu
+          if [ -z "${SONAR_HOST_URL:-}" ] || [ -z "${SONAR_TOKEN:-}" ]; then
+            echo "Skipping SonarQube: SONAR_HOST_URL or SONAR_TOKEN not configured"
+            exit 0
+          fi
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e SONAR_USER_HOME=/tmp/.sonar \
+            -e SONAR_HOST_URL="$SONAR_HOST_URL" \
+            -e SONAR_TOKEN="$SONAR_TOKEN" \
+            -v "$PWD:/usr/src" \
+            -w /usr/src \
+            docker.io/sonarsource/sonar-scanner-cli:12.1.0.3233_8.0.1 \
+            -Dsonar.working.directory=/tmp/sonar-work
+
+  publish-core:
+    name: Publish westyx-nexus to crates.io
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    needs: [fmt, clippy, rustdoc, package-shape, audit, deny, semver, trivy, test, msrv, floor]
+    runs-on: [self-hosted, build]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Verify ancestry and publish core crate
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "ERROR: CARGO_REGISTRY_TOKEN is empty for tag ${TAG}."
+            exit 1
+          fi
+          git fetch origin main
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
+            echo "ERROR: Tag ${TAG} is not on origin/main. Refusing to publish."
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          docker run --rm \
+            -e CARGO_REGISTRY_TOKEN="$CARGO_REGISTRY_TOKEN" \
+            -e CARGO_TARGET_DIR=/tmp/target \
+            -e VERSION="$VERSION" \
+            -v "$PWD:/src:ro" \
+            "${RUST_IMAGE}" \
+            bash -ec '
+              cp -a /src /tmp/work
+              cd /tmp/work
+              sed -i "0,/^version = \".*\"/s//version = \"${VERSION}\"/" Cargo.toml
+              sed -i "0,/^version = \".*\"/s//version = \"${VERSION}\"/" openfeature/Cargo.toml
+              sed -i "s|^westyx-nexus = { version = \"[^\"]*\"|westyx-nexus = { version = \"${VERSION}\"|" openfeature/Cargo.toml
+              if curl -sf -o /dev/null -H "User-Agent: westyx-nexus-ci" "https://crates.io/api/v1/crates/westyx-nexus/${VERSION}"; then
+                echo "westyx-nexus ${VERSION} is already on crates.io - nothing to do"
+                exit 0
+              fi
+              cargo publish -p westyx-nexus --allow-dirty
+            '
+
+  publish-openfeature:
+    name: Publish westyx-nexus-openfeature to crates.io
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    needs: [publish-core]
+    runs-on: [self-hosted, build]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Wait for core and publish openfeature crate
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          VERSION="${TAG#v}"
+          echo "Waiting for westyx-nexus ${VERSION} on crates.io..."
+          found=0
+          for attempt in $(seq 1 30); do
+            if curl -sf -o /dev/null -H "User-Agent: westyx-nexus-ci" "https://crates.io/api/v1/crates/westyx-nexus/${VERSION}"; then
+              found=1
+              break
+            fi
+            sleep 10
+          done
+          if [ "$found" -ne 1 ]; then
+            echo "ERROR: westyx-nexus ${VERSION} did not appear on crates.io in time."
+            exit 1
+          fi
+          docker run --rm \
+            -e CARGO_REGISTRY_TOKEN="$CARGO_REGISTRY_TOKEN" \
+            -e CARGO_TARGET_DIR=/tmp/target \
+            -e VERSION="$VERSION" \
+            -v "$PWD:/src:ro" \
+            "${RUST_IMAGE}" \
+            bash -ec '
+              cp -a /src /tmp/work
+              cd /tmp/work
+              sed -i "0,/^version = \".*\"/s//version = \"${VERSION}\"/" Cargo.toml
+              sed -i "0,/^version = \".*\"/s//version = \"${VERSION}\"/" openfeature/Cargo.toml
+              sed -i "s|^westyx-nexus = { version = \"[^\"]*\"|westyx-nexus = { version = \"${VERSION}\"|" openfeature/Cargo.toml
+              if curl -sf -o /dev/null -H "User-Agent: westyx-nexus-ci" "https://crates.io/api/v1/crates/westyx-nexus-openfeature/${VERSION}"; then
+                echo "westyx-nexus-openfeature ${VERSION} is already on crates.io - nothing to do"
+                exit 0
+              fi
+              cargo publish -p westyx-nexus-openfeature --allow-dirty
+            '
+
+  github-release:
+    name: Create GitHub Release
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    needs: [publish-openfeature]
+    runs-on: [self-hosted, build]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Create release via GitHub API
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          VERSION="${TAG#v}"
+          NOTES=$(awk -v ver="$VERSION" '
+            $0 ~ "^## \\[v?" ver "\\]" { found=1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md | sed -e '/./,$!d')
+          if [ -n "$NOTES" ]; then
+            BODY=$(jq -nc --arg tag "$TAG" --arg body "$NOTES" '{tag_name: $tag, name: $tag, body: $body}')
+          else
+            BODY=$(jq -nc --arg tag "$TAG" '{tag_name: $tag, name: $tag, generate_release_notes: true}')
+          fi
+          curl -fsS -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases" \
+            -d "$BODY" \
+            >/dev/null
+          echo "Created GitHub Release ${TAG}"
+
+  notify-nexus-release:
+    name: Notify Nexus SDK catalog
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    needs: [github-release]
+    runs-on: [self-hosted, build]
+    continue-on-error: true
+    steps:
+      - name: Report release to Nexus dev and prod catalogs
+        env:
+          TAG: ${{ github.ref_name }}
+          NEXUS_DEV_API_URL: ${{ vars.NEXUS_DEV_API_URL }}
+          NEXUS_PROD_API_URL: ${{ vars.NEXUS_PROD_API_URL }}
+          NEXUS_DEV_SDK_RELEASE_TOKEN: ${{ secrets.NEXUS_DEV_SDK_RELEASE_TOKEN }}
+          NEXUS_PROD_SDK_RELEASE_TOKEN: ${{ secrets.NEXUS_PROD_SDK_RELEASE_TOKEN }}
+        run: |
+          set -eu
+          VERSION="${TAG#v}"
+          RELEASE_URL="https://crates.io/crates/westyx-nexus/${VERSION}"
+          PAYLOAD=$(jq -nc --arg v "$VERSION" --arg u "$RELEASE_URL" '{version: $v, release_url: $u}')
+          notify() {
+            ENV_NAME="$1"
+            BASE_URL="$2"
+            TOKEN="$3"
+            if [ -z "$TOKEN" ]; then
+              echo "Skipping ${ENV_NAME}: token not configured"
+              return 0
+            fi
+            echo "Reporting rust ${VERSION} to ${ENV_NAME} (${BASE_URL})..."
+            curl -fsS --max-time 15 -X POST "${BASE_URL}/v1/internal/sdk-versions/rust" \
+              -H "Authorization: Bearer ${TOKEN}" \
+              -H "Content-Type: application/json" \
+              -d "$PAYLOAD"
+            echo ""
+          }
+          notify "dev"  "${NEXUS_DEV_API_URL:-https://api.westyx.cloud}" "${NEXUS_DEV_SDK_RELEASE_TOKEN:-}" || true
+          notify "prod" "${NEXUS_PROD_API_URL:-https://api.westyx.dev}"  "${NEXUS_PROD_SDK_RELEASE_TOKEN:-}" || true

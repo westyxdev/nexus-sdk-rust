@@ -1,0 +1,8 @@
+# Resolve dependency versions against this crate's declared `rust-version`
+# rather than the toolchain that happens to be installed.
+#
+# Without it, `--features aws-iam` picks the newest AWS crates, which today
+# require a much newer rustc than the SDK advertises - so the feature would
+# fail to build for exactly the consumers the MSRV promises to support.
+[resolver]
+incompatible-rust-versions = "fallback"

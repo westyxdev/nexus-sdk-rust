@@ -1,0 +1,123 @@
+[workspace]
+members = [".", "openfeature"]
+resolver = "3"
+
+# Lint policy in one reviewable place, inherited by both crates via
+# `[lints] workspace = true`. `unsafe` stays forbidden at the crate roots
+# (`#![forbid(unsafe_code)]`) - the strongest and most visible place for that
+# invariant. The noisy pedantic/nursery clippy groups are deliberately not
+# enabled; the default clippy set already runs as `-D warnings` in CI.
+[workspace.lints.rust]
+missing_docs = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+todo = "warn"
+dbg_macro = "warn"
+unimplemented = "warn"
+
+[package]
+name = "westyx-nexus"
+version = "0.18.0-beta.2"
+edition = "2024"
+# Measured, not assumed: the patched aws-smithy-json (0.62.7, CVE-2026-18140)
+# and the advisory-free dependency set need 1.91.1. CI builds and tests with
+# exactly this toolchain (the `msrv` job), so the promise stays true.
+rust-version = "1.91.1"
+description = "Westyx Nexus SDK for Rust - secrets, configs and feature flags"
+license = "MIT"
+repository = "https://github.com/westyxdev/nexus-sdk-rust"
+keywords = ["secrets", "config", "feature-flags", "nexus", "westyx"]
+categories = ["api-bindings", "config"]
+# Only the crate itself ships to crates.io. Without this, internal files
+# (CI configuration, agent instructions) are published to a public registry.
+include = ["src/**/*.rs", "README.md", "CHANGELOG.md", "LICENSE"]
+
+[lints]
+workspace = true
+
+[features]
+default = []
+
+# Synchronous facade over the async core, for consumers with no runtime of
+# their own. It owns a small multi-threaded runtime on dedicated threads, so a
+# blocking call works from anywhere - including from inside another runtime,
+# where a bare `Runtime::block_on` would panic.
+blocking = ["tokio/rt-multi-thread", "tokio/net"]
+
+# The aws_iam WIF provider (AWS IAM Caller Identity) is off by default: it
+# pulls in the official AWS credential + SigV4 crates. Enable it only on
+# non-EKS AWS compute (ECS/Fargate, Lambda, plain EC2) that authenticates via
+# aws_iam. The newest AWS crates require a newer Rust than this crate's floor;
+# `resolver.incompatible-rust-versions = "fallback"` keeps them on it.
+aws-iam = [
+    "dep:aws-config",
+    "dep:aws-credential-types",
+    "dep:aws-sigv4",
+    "dep:aws-smithy-runtime-api",
+]
+
+[dependencies]
+# rustls is reqwest 0.13's default TLS backend (`default-tls = ["rustls"]`), so
+# the crate carries no OpenSSL system dependency. `stream` is deliberately NOT
+# enabled: `Response::chunk()` is ungated and is all the SSE reader needs.
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls",
+    "http2",
+    "charset",
+    "json",
+    "query",
+    "system-proxy",
+] }
+tokio = { version = "1", default-features = false, features = [
+    "rt",
+    "time",
+    "sync",
+] }
+tracing = { version = "0.1.37", default-features = false, features = ["std", "attributes"] }
+serde = { version = "1", features = ["derive"] }
+# 1.0.25 is the floor: json! needs $crate::json_internal, absent before it.
+serde_json = "1.0.25"
+# Secret values are held as `SecretString`: zeroised on drop (so a replaced
+# cache snapshot leaves no plaintext in freed heap) and redacted by `Debug`.
+secrecy = "0.10"
+# Direct dependency for zeroising transient response buffers that carry secrets.
+zeroize = "1.8"
+thiserror = "2"
+percent-encoding = "2"
+# 2.5.9 fixes RUSTSEC-2026-0592 (nested blob: stack overflow in Url::origin).
+url = "2.5.9"
+# Used for the private, mode-0700 directory that holds materialised file-type
+# secrets. 3.10.0 is the floor: Builder::permissions() is absent before it.
+tempfile = "3.10.0"
+
+[target.'cfg(unix)'.dependencies]
+# Provides kernel-accurate O_NOFOLLOW across architectures (x86_64, aarch64, ppc64)
+# without any unsafe code.
+libc = "0.2"
+
+# Optional - only compiled with the `aws-iam` feature.
+aws-config = { version = "1", default-features = false, features = [
+    "behavior-version-latest",
+    "rustls",
+    "rt-tokio",
+], optional = true }
+aws-credential-types = { version = "1", optional = true }
+aws-sigv4 = { version = "1", optional = true }
+aws-smithy-runtime-api = { version = "1", optional = true }
+
+[dev-dependencies]
+# 1.3.0 is the floor: header() returns &HeaderValue, not &str, from here on.
+mockito = "1.3.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tracing-subscriber = { version = "0.3", features = ["fmt"] }
+url = "2.5.9"
+# Not used directly: pins the floor of a transitive dep (via sharded-slab,
+# via tracing-subscriber) whose own "1" floor is the broken pre-hygiene 1.0.0.
+lazy_static = "1.1.0"
+
+[package.metadata.docs.rs]
+# Document every feature, including aws-iam and blocking.
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

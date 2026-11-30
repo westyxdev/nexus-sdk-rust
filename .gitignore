@@ -1,0 +1,4 @@
+/target/
+
+# Coverage output (produced by the CI coverage job)
+lcov.info

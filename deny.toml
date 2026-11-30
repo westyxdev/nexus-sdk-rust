@@ -1,0 +1,44 @@
+# cargo-deny policy for a crate published to a public registry with an optional
+# AWS dependency tree. Advisories, licences, bans and sources are all checked;
+# `cargo audit` covers advisories too, but only cargo-deny adds the other three.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+# RUSTSEC ids accepted with a reason go here.
+ignore = []
+
+[licenses]
+version = 2
+# The permissive set actually present in this crate's tree (core plus the
+# aws-iam feature). A dependency introducing anything outside this list should
+# be a conscious decision, so the build fails until the licence is added here.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "MPL-2.0",
+    "CDLA-Permissive-2.0",
+    "OpenSSL",
+]
+confidence-threshold = 0.9
+
+[bans]
+# Duplicate transitive versions (windows-sys, syn, core-foundation) come from
+# reqwest and the AWS crates and are not ours to unify, so they warn rather than
+# fail. A wildcard version requirement in our own manifests is a mistake.
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
