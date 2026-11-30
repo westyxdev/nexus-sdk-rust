@@ -16,13 +16,13 @@ OpenFeature provider over it.
 `westyx-nexus` on [crates.io](https://crates.io/crates/westyx-nexus). Minimum supported Rust
 version **1.91.1**, tested in CI next to stable. The crate is on the beta track, so its public surface
 may still change between releases; pin an exact version if that matters to you. Latest release:
-**v0.18.0-beta.2** - see the [version history](https://docs.westyx.dev/sdks/rust/version-history).
+**v0.18.0-beta.3** - see the [version history](https://docs.westyx.dev/sdks/rust/version-history).
 
 ## Install
 
 ```toml
 [dependencies]
-westyx-nexus = "0.18.0-beta.2"
+westyx-nexus = "0.18.0-beta.3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 

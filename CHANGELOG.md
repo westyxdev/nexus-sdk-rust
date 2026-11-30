@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.18.0-beta.3] - 2026-11-30
+
+### Changed
+
+- Updated package repository metadata to `https://github.com/westyxdev/nexus-sdk-rust`.
+
 ## [0.18.0-beta.2] - 2026-11-27
 
 - **Internal cleanup:** decomposed complex sync, auth-retry, SSE stream, and WIF token-source helpers to satisfy SonarQube Rust cognitive complexity rules (`rust:S3776`) with zero behavioral changes.
