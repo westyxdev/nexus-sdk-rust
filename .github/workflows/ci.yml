@@ -126,11 +126,16 @@ jobs:
           docker run --rm \
             -e CARGO_TERM_COLOR=always \
             -e CARGO_TARGET_DIR=/tmp/target \
+            -v nexus-rust-tools:/opt/cargo-tools \
             -v "$PWD:/src:ro" \
             -w /src \
             "${RUST_IMAGE}" \
             bash -ec '
-              cargo install cargo-audit --locked --version =0.23.0
+              export PATH="/opt/cargo-tools/bin:$PATH"
+              if [ ! -f /opt/cargo-tools/.cargo-audit-0.23.0 ]; then
+                cargo install cargo-audit --locked --version =0.23.0 --root /opt/cargo-tools --force
+                touch /opt/cargo-tools/.cargo-audit-0.23.0
+              fi
               cargo audit
             '
 
@@ -144,11 +149,16 @@ jobs:
           docker run --rm \
             -e CARGO_TERM_COLOR=always \
             -e CARGO_TARGET_DIR=/tmp/target \
+            -v nexus-rust-tools:/opt/cargo-tools \
             -v "$PWD:/src:ro" \
             -w /src \
             "${RUST_IMAGE}" \
             bash -ec '
-              cargo install cargo-deny --locked --version =0.22.1
+              export PATH="/opt/cargo-tools/bin:$PATH"
+              if [ ! -f /opt/cargo-tools/.cargo-deny-0.22.1 ]; then
+                cargo install cargo-deny --locked --version =0.22.1 --root /opt/cargo-tools --force
+                touch /opt/cargo-tools/.cargo-deny-0.22.1
+              fi
               cargo deny check
             '
 
@@ -162,11 +172,16 @@ jobs:
           docker run --rm \
             -e CARGO_TERM_COLOR=always \
             -e CARGO_TARGET_DIR=/tmp/target \
+            -v nexus-rust-tools:/opt/cargo-tools \
             -v "$PWD:/src:ro" \
             -w /src \
             "${RUST_IMAGE}" \
             bash -ec '
-              cargo install cargo-semver-checks --locked --version =0.51.0
+              export PATH="/opt/cargo-tools/bin:$PATH"
+              if [ ! -f /opt/cargo-tools/.cargo-semver-checks-0.51.0 ]; then
+                cargo install cargo-semver-checks --locked --version =0.51.0 --root /opt/cargo-tools --force
+                touch /opt/cargo-tools/.cargo-semver-checks-0.51.0
+              fi
               cargo semver-checks check-release
             '
 
@@ -279,12 +294,17 @@ jobs:
             -e CARGO_TARGET_DIR=/tmp/target \
             -e HOST_UID="$HOST_UID" \
             -e HOST_GID="$HOST_GID" \
+            -v nexus-rust-tools:/opt/cargo-tools \
             -v "$PWD:/src" \
             -w /src \
             "${RUST_IMAGE}" \
             bash -ec '
+              export PATH="/opt/cargo-tools/bin:$PATH"
               rustup component add llvm-tools-preview
-              cargo install cargo-llvm-cov --locked --version =0.9.2
+              if [ ! -f /opt/cargo-tools/.cargo-llvm-cov-0.9.2 ]; then
+                cargo install cargo-llvm-cov --locked --version =0.9.2 --root /opt/cargo-tools --force
+                touch /opt/cargo-tools/.cargo-llvm-cov-0.9.2
+              fi
               cargo llvm-cov --workspace --all-features --no-report
               cargo llvm-cov report --lcov --output-path /src/lcov.info
               cargo llvm-cov report --summary-only
