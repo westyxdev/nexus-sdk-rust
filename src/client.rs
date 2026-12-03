@@ -206,6 +206,7 @@ pub(crate) struct Inner {
     /// facade) cannot panic for want of a runtime context.
     runtime: tokio::runtime::Handle,
     stream_started: AtomicBool,
+    stream_connected: Arc<AtomicBool>,
     closed: AtomicBool,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     /// Declared LAST so `blocking::Runtime` is dropped only after `Inner::drop`
@@ -322,6 +323,7 @@ impl NexusClient {
             file_secrets: Arc::new(Mutex::new(FileSecretStore::new())),
             runtime: tokio::runtime::Handle::current(),
             stream_started: AtomicBool::new(false),
+            stream_connected: Arc::new(AtomicBool::new(false)),
             closed: AtomicBool::new(false),
             tasks: Mutex::new(Vec::new()),
             runtime_guard,
@@ -614,6 +616,12 @@ impl NexusClient {
         crate::stream::start(&self.inner)
     }
 
+    /// True while the SSE live-update stream has an active connection (after a successful 2xx response).
+    #[must_use]
+    pub fn is_stream_connected(&self) -> bool {
+        self.inner.is_stream_connected()
+    }
+
     /// Trigger a sync explicitly. Unlike the background refresh, this ignores
     /// the billing and quarantine back-offs - the caller asked for it.
     pub async fn sync(&self) -> Result<(), NexusError> {
@@ -704,6 +712,7 @@ impl Inner {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.stream_connected.store(false, Ordering::Release);
         for task in lock(&self.tasks).drain(..) {
             task.abort();
         }
@@ -1341,6 +1350,14 @@ impl Inner {
 
     pub(crate) fn clear_stream_started(&self) {
         self.stream_started.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn stream_connected_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stream_connected)
+    }
+
+    pub(crate) fn is_stream_connected(&self) -> bool {
+        !self.is_closed() && self.stream_connected.load(Ordering::Acquire)
     }
 
     pub(crate) fn register_task(&self, task: JoinHandle<()>) {

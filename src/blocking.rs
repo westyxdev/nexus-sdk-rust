@@ -180,6 +180,12 @@ impl NexusClient {
         self.inner.run_stream()
     }
 
+    /// See [`crate::NexusClient::is_stream_connected`].
+    #[must_use]
+    pub fn is_stream_connected(&self) -> bool {
+        self.inner.is_stream_connected()
+    }
+
     /// See [`crate::NexusClient::sync`].
     pub fn sync(&self) -> Result<(), NexusError> {
         let client = self.inner.clone();
