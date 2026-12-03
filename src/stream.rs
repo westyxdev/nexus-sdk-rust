@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 use std::sync::Weak;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::client::{BILLING_BACKOFF, ENVIRONMENT_HOLD, Inner, SyncTrigger, TERMINAL_BACKOFF};
@@ -36,6 +37,7 @@ const MAX_LINE: usize = 64 * 1024;
 #[derive(Debug, Clone)]
 pub struct StreamHandle {
     abort: Option<tokio::task::AbortHandle>,
+    connected: Arc<AtomicBool>,
 }
 
 impl StreamHandle {
@@ -51,6 +53,29 @@ impl StreamHandle {
     #[must_use]
     pub fn is_owner(&self) -> bool {
         self.abort.is_some()
+    }
+
+    /// True while the client's SSE live-update stream has an active connection (after a successful 2xx response).
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Acquire)
+    }
+}
+
+/// Marks the stream connected while held and clears the flag on every exit
+/// path (disconnect, error, task abort, or panic).
+struct StreamConnectedGuard(Arc<AtomicBool>);
+
+impl StreamConnectedGuard {
+    fn enter(flag: Arc<AtomicBool>) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+
+impl Drop for StreamConnectedGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -81,13 +106,20 @@ enum ConnectOutcome {
 /// Start the SSE task. Idempotent: the second call does not open a second
 /// connection.
 pub(crate) fn start(inner: &Arc<Inner>) -> StreamHandle {
+    let connected = inner.stream_connected_flag();
     if inner.is_closed() {
         tracing::warn!("run_stream() called on a closed client; ignoring");
-        return StreamHandle { abort: None };
+        return StreamHandle {
+            abort: None,
+            connected,
+        };
     }
     if !inner.mark_stream_started() {
         tracing::debug!("run_stream() called again; the stream is already running");
-        return StreamHandle { abort: None };
+        return StreamHandle {
+            abort: None,
+            connected,
+        };
     }
 
     let weak = Arc::downgrade(inner);
@@ -100,6 +132,7 @@ pub(crate) fn start(inner: &Arc<Inner>) -> StreamHandle {
     });
     let handle = StreamHandle {
         abort: Some(task.abort_handle()),
+        connected,
     };
     inner.register_task(task);
     handle
@@ -224,7 +257,11 @@ async fn connect_once(inner: &Arc<Inner>, connected_at: &mut Option<Instant>) ->
         Err(outcome) => return outcome,
     };
 
+    if inner.is_closed() {
+        return ConnectOutcome::Closed;
+    }
     *connected_at = Some(Instant::now());
+    let _connected_guard = StreamConnectedGuard::enter(inner.stream_connected_flag());
     tracing::info!("SSE stream connected");
 
     consume_stream(inner, &mut resp).await

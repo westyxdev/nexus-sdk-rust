@@ -1658,3 +1658,134 @@ async fn stream_can_restart_after_abort() {
     restarted.abort();
     client.close();
 }
+
+#[tokio::test]
+async fn stream_connected_tracks_live_connection_state() {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let sse_connected = Arc::new(tokio::sync::Notify::new());
+    let sse_connected_srv = Arc::clone(&sse_connected);
+    let sse_drop = Arc::new(tokio::sync::Notify::new());
+    let sse_drop_srv = Arc::clone(&sse_drop);
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let sse_connected_conn = Arc::clone(&sse_connected_srv);
+            let sse_drop_conn = Arc::clone(&sse_drop_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let Ok(n) = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await else {
+                    return;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /v1/sync") {
+                    let body = r#"{"configs":{},"secrets":{},"flags":{},"synced_at":"2026-01-01T00:00:00Z","key_type":"sk"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                } else if req.starts_with("GET /v1/stream") {
+                    let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n: connected\n\n";
+                    let _ = socket.write_all(headers.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    sse_connected_conn.notify_one();
+                    sse_drop_conn.notified().await;
+                    let _ = socket.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let cfg = NexusConfig {
+        api_key: "wxs_test_key".into(),
+        endpoint: format!("http://{addr}"),
+        ..Default::default()
+    };
+    let client = NexusClient::create(cfg).await.expect("create");
+    assert!(!client.is_stream_connected());
+
+    let handle = client.run_stream();
+    tokio::time::timeout(Duration::from_secs(5), sse_connected.notified())
+        .await
+        .expect("initial stream connect timed out");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !client.is_stream_connected() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(client.is_stream_connected());
+    assert!(handle.is_connected());
+
+    // Server closes connection: flag must drop to false during backoff, then return to true on reconnect.
+    sse_drop.notify_one();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while client.is_stream_connected() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!client.is_stream_connected());
+    assert!(!handle.is_connected());
+
+    tokio::time::timeout(Duration::from_secs(5), sse_connected.notified())
+        .await
+        .expect("stream reconnect timed out");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !client.is_stream_connected() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(client.is_stream_connected());
+    assert!(handle.is_connected());
+
+    // abort() clears connected state.
+    handle.abort();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while client.is_stream_connected() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!client.is_stream_connected());
+    assert!(!handle.is_connected());
+
+    // Restart and verify close() clears connected state immediately.
+    let restarted = client.run_stream();
+    tokio::time::timeout(Duration::from_secs(5), sse_connected.notified())
+        .await
+        .expect("stream restart timed out");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !client.is_stream_connected() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(client.is_stream_connected());
+    client.close();
+    assert!(!client.is_stream_connected());
+    assert!(!restarted.is_connected());
+
+    sse_drop.notify_waiters();
+    srv.abort();
+}
+
+#[test]
+fn blocking_client_exposes_is_stream_connected() {
+    let mut server = Server::new();
+    server
+        .mock("GET", "/v1/sync")
+        .with_status(200)
+        .with_header("Content-Type", "application/json")
+        .with_body(r#"{"configs":{},"secrets":{},"flags":{},"synced_at":"2026-01-01T00:00:00Z","key_type":"sk"}"#)
+        .create();
+
+    let cfg = NexusConfig {
+        api_key: "wxs_test_key".into(),
+        endpoint: server.url(),
+        ..Default::default()
+    };
+    let client = westyx_nexus::blocking::NexusClient::create(cfg).expect("create");
+    assert!(!client.is_stream_connected());
+    client.close();
+}
