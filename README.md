@@ -8,8 +8,7 @@ feature gives the same surface to applications with no runtime of their own, and
 OpenFeature provider over it.
 
 **Documentation: [docs.westyx.dev/sdks/rust](https://docs.westyx.dev/sdks/rust)** - start with
-[Installation](https://docs.westyx.dev/sdks/rust/installation). The
-[wiki](https://github.com/westyxdev/nexus-sdk-rust/wiki) carries the same pages.
+[Installation](https://docs.westyx.dev/sdks/rust/installation).
 
 ## Package
 
