@@ -26,5 +26,4 @@ Each publish step checks the registry first and skips a version already there, s
 
 ## Docs to update on release
 - This repo's own README, plus `openfeature/README.md`
-- This SDK's wiki - a separate git repository (`rust.wiki`)
 - This SDK's page in the `public-documentation` repository's `sdks/rust` directory, sibling to this repo
