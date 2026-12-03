@@ -1663,7 +1663,9 @@ async fn stream_can_restart_after_abort() {
 async fn stream_connected_tracks_live_connection_state() {
     use tokio::io::AsyncWriteExt;
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
     let addr = listener.local_addr().expect("local_addr");
     let sse_connected = Arc::new(tokio::sync::Notify::new());
     let sse_connected_srv = Arc::clone(&sse_connected);
