@@ -1772,6 +1772,7 @@ async fn stream_connected_tracks_live_connection_state() {
     srv.abort();
 }
 
+#[cfg(feature = "blocking")]
 #[test]
 fn blocking_client_exposes_is_stream_connected() {
     let mut server = Server::new();
