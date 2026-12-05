@@ -66,6 +66,7 @@ mod timeutil;
 mod wif;
 #[cfg(feature = "aws-iam")]
 mod wif_aws_iam;
+mod wif_azure_entra;
 mod wif_developer;
 mod wif_source;
 

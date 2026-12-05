@@ -143,6 +143,20 @@ pub(crate) fn build_metadata_client() -> Result<Client, NexusError> {
         .map_err(NexusError::transport)
 }
 
+/// The HTTP client for Entra ID `client_assertion` token exchanges: 10 s
+/// deadline, redirects disabled so `client_assertion` is never forwarded to
+/// another host, and no cookies.
+pub(crate) fn build_entra_token_client() -> Result<Client, NexusError> {
+    Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .pool_idle_timeout(Some(POOL_IDLE_TIMEOUT))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(user_agent())
+        .build()
+        .map_err(NexusError::transport)
+}
+
 /// Read a response body with a hard byte cap. Exceeding the cap is a size
 /// error - the truncated document is never handed to the parser.
 pub(crate) async fn read_bounded(resp: &mut Response, limit: usize) -> Result<Vec<u8>, NexusError> {
