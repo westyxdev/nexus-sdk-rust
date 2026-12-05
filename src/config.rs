@@ -249,8 +249,12 @@ pub struct WifConfig {
 
     /// Audience requested from the workload identity provider. Required by the
     /// Azure IMDS path, where it MUST be the app registration's Application ID
-    /// URI (`api://<client-id>`) - the generic default is refused. Defaults to
-    /// `westyx-nexus` for GCP; informational for file-based providers.
+    /// URI (`api://<client-id>`) - the generic default is refused. On AKS
+    /// Workload Identity (`$AZURE_FEDERATED_TOKEN_FILE`), an `api://<client-id>`
+    /// audience exchanges the projected JWT at Entra ID's v2.0 token endpoint
+    /// for an Entra ID access token; any other value sends the projected JWT
+    /// directly. Defaults to `westyx-nexus` for GCP; informational for other
+    /// file-based providers.
     pub audience: Option<String>,
 
     /// AWS region for the `aws_iam` STS endpoint

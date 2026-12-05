@@ -1,6 +1,6 @@
 [package]
 name = "westyx-nexus-openfeature"
-version = "0.18.0-beta.3"
+version = "0.19.0-beta.1"
 edition = "2024"
 # The open-feature crate's own dependency set is what sets this floor; the
 # core SDK's is lower. Verified by building with exactly this toolchain in CI.
@@ -16,7 +16,7 @@ include = ["src/**/*.rs", "README.md", "LICENSE"]
 workspace = true
 
 [dependencies]
-westyx-nexus = { version = "0.18.0-beta.3", path = ".." }
+westyx-nexus = { version = "0.19.0-beta.1", path = ".." }
 open-feature = "0.3"
 # The upstream FeatureProvider trait is itself declared with #[async_trait], so
 # an implementation has to use the macro too - it is not a style choice here.

@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.19.0-beta.1] - 2026-12-05
+
+Released in lockstep with `westyx-nexus-openfeature v0.19.0-beta.1`.
+
+### Changed
+
+- **Azure AKS Workload Identity Entra ID `client_assertion` exchange:** when `$AZURE_FEDERATED_TOKEN_FILE` is set and `wif.audience` uses an Entra ID Application ID URI (`api://<client-id>`), `WifProvider::Azure` (and `WifProvider::Auto` when `$AZURE_FEDERATED_TOKEN_FILE` is selected, i.e. when no Kubernetes or AWS token file takes precedence; use `WifProvider::Azure` explicitly on AKS pods with a mounted Kubernetes service-account token) now exchanges the projected Kubernetes JWT at `${AZURE_AUTHORITY_HOST}/${AZURE_TENANT_ID}/oauth2/v2.0/token` for an Entra ID access token scoped to `<audience>/.default`. Requires `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, and HTTPS-only `AZURE_AUTHORITY_HOST`, refuses HTTP redirects, bounds responses to 64 KiB, and redacts sensitive assertion and error body content. Non-`api://` audiences preserve the backward-compatible direct projected token file exchange.
+- **Stricter Azure `api://` audience validation:** both the AKS Entra ID and Azure IMDS paths now reject `api:///`, query strings (`?`), fragments (`#`), and non-ASCII or control characters in `wif.audience`.
+
 ## [0.18.0-beta.3] - 2026-11-30
 
 ### Changed

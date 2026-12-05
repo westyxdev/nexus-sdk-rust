@@ -17,6 +17,9 @@ use zeroize::Zeroize as _;
 use crate::config::{WifConfig, WifCredential, WifProvider};
 use crate::errors::NexusError;
 use crate::http::{MAX_METADATA_BODY, build_metadata_client, read_bounded};
+use crate::wif_azure_entra::{
+    AZURE_API_AUDIENCE_PREFIX, AzureEntraSource, AzureEnv, is_valid_azure_api_audience,
+};
 use crate::wif_source::WifCredentialSource;
 
 pub(crate) const DEFAULT_WIF_AUDIENCE: &str = "westyx-nexus";
@@ -61,6 +64,9 @@ pub(crate) enum TokenSource {
         url: String,
         audience: String,
     },
+    /// Azure AKS Workload Identity federated token exchanged at Entra ID's
+    /// v2.0 token endpoint via `client_assertion`.
+    AzureEntra(AzureEntraSource),
 }
 
 impl TokenSource {
@@ -79,11 +85,12 @@ impl TokenSource {
                 url,
                 audience,
             } => fetch_azure_imds_token(client, url, audience).await,
+            TokenSource::AzureEntra(source) => source.token().await,
         }
     }
 }
 
-async fn read_projected_token_file(
+pub(crate) async fn read_projected_token_file(
     path: PathBuf,
     provider: WifProvider,
 ) -> Result<String, NexusError> {
@@ -294,7 +301,10 @@ impl IntoResolvedWif for crate::wif_developer::DevCredential {
 ///  1. Kubernetes projected service-account token file
 ///  2. AWS IRSA web-identity token file (`$AWS_WEB_IDENTITY_TOKEN_FILE` set
 ///     AND the file exists - a stale env var alone does not select AWS)
-///  3. Azure Workload Identity projected token file
+///  3. Azure Workload Identity projected token file (routed through Entra ID
+///     `client_assertion` exchange when `audience` starts with `api://`; on
+///     AKS pods with a mounted Kubernetes token, select `WifProvider::Azure`
+///     explicitly)
 ///  4. GCE metadata server (live probe)
 ///  5. Azure IMDS (live probe; requires an explicit `api://<client-id>`
 ///     audience)
@@ -313,7 +323,17 @@ async fn auto_detect(audience: &str, base_host: &str) -> Result<ResolvedWif, Nex
         )
     })
     .await?;
-    auto_detect_with(audience, base_host, token_file, &MetadataProbes::Live, None).await
+    let azure_env = AzureEnv::from_process();
+    auto_detect_with(
+        audience,
+        base_host,
+        token_file,
+        &MetadataProbes::Live,
+        None,
+        &azure_env,
+        false,
+    )
+    .await
 }
 
 /// Which metadata servers answer.
@@ -358,8 +378,18 @@ async fn auto_detect_with(
     token_file: Option<TokenSource>,
     probes: &MetadataProbes,
     dev_dir: Option<PathBuf>,
+    azure_env: &AzureEnv,
+    allow_loopback_http: bool,
 ) -> Result<ResolvedWif, NexusError> {
     if let Some(source) = token_file {
+        if let TokenSource::File {
+            path,
+            provider: WifProvider::Azure,
+        } = source
+        {
+            return azure_source_with(Some(path), audience, azure_env, allow_loopback_http)
+                .map(ResolvedWif::Exchange);
+        }
         return Ok(ResolvedWif::Exchange(ExchangeSource::Oidc(source)));
     }
     if probes.gcp().await {
@@ -374,7 +404,8 @@ async fn auto_detect_with(
         )?)));
     }
     if probes.azure().await {
-        return azure_source(audience).map(ResolvedWif::Exchange);
+        return azure_source_with(None, audience, azure_env, allow_loopback_http)
+            .map(ResolvedWif::Exchange);
     }
     // Last, deliberately. `discover_in` reports WifNotConfigured when there is
     // no developer credential either, which keeps the terminal error unchanged.
@@ -454,22 +485,32 @@ pub(crate) fn azure_imds_source(url: String, audience: String) -> Result<TokenSo
     })
 }
 
-/// Pick the Azure credential path: the AKS Workload Identity projected token
-/// file when present, otherwise the IMDS managed-identity endpoint. The IMDS
-/// path refuses the generic default audience - Azure AD rejects a bare
-/// `westyx-nexus` resource, so failing fast with guidance beats a confusing
-/// 400 from IMDS.
+/// Pick the Azure credential path:
+///   - AKS Workload Identity (`$AZURE_FEDERATED_TOKEN_FILE`) with an
+///     `api://<client-id>` audience: exchange the projected JWT at Entra ID's
+///     v2.0 token endpoint for an Entra ID access token.
+///   - AKS Workload Identity without an `api://` audience: send the projected
+///     JWT directly (backward-compatible path).
+///   - Otherwise: fetch a managed-identity token from Azure IMDS (requires an
+///     explicit `api://<client-id>` audience).
 fn azure_source(audience: &str) -> Result<ExchangeSource, NexusError> {
-    azure_source_with(env_path(AZURE_FEDERATED_TOKEN_ENV), audience)
+    let env = AzureEnv::from_process();
+    azure_source_with(env_path(AZURE_FEDERATED_TOKEN_ENV), audience, &env, false)
 }
 
-/// The decision itself, with the environment lookup lifted out so it can be
+/// The decision itself, with the environment lookups lifted out so it can be
 /// exercised without mutating process-wide state.
 fn azure_source_with(
     federated_file: Option<PathBuf>,
     audience: &str,
+    azure_env: &AzureEnv,
+    allow_loopback_http: bool,
 ) -> Result<ExchangeSource, NexusError> {
     if let Some(path) = federated_file {
+        if audience.trim().starts_with(AZURE_API_AUDIENCE_PREFIX) {
+            let source = AzureEntraSource::build(path, audience, azure_env, allow_loopback_http)?;
+            return Ok(ExchangeSource::Oidc(TokenSource::AzureEntra(source)));
+        }
         return Ok(ExchangeSource::Oidc(TokenSource::File {
             path,
             provider: WifProvider::Azure,
@@ -477,10 +518,7 @@ fn azure_source_with(
     }
     // Strict Azure IMDS audience check (untrimmed): prevents minting broad ARM
     // tokens (e.g. https://management.azure.com) and sending them to Nexus.
-    if !audience.starts_with("api://")
-        || audience == "api://"
-        || audience.chars().any(char::is_whitespace)
-    {
+    if !is_valid_azure_api_audience(audience) {
         return Err(NexusError::Config(
             "`wif.audience` for Azure IMDS must use the Application ID URI form `api://<client-id>` with no whitespace".into(),
         ));
@@ -671,6 +709,7 @@ mod tests {
 
     #[tokio::test]
     async fn azure_imds_enforces_strict_api_audience() {
+        let env = AzureEnv::default();
         for audience in [
             "",
             DEFAULT_WIF_AUDIENCE,
@@ -679,30 +718,77 @@ mod tests {
             "api://x ",
             "api://x y",
             "api://",
+            "api:///",
+            "api://x?a=1",
+            "api://x#frag",
         ] {
-            let err = azure_source_with(None, audience)
+            let err = azure_source_with(None, audience, &env, false)
                 .map(|_| ())
-                .expect_err("non-api:// or whitespace audience must be refused");
+                .expect_err("non-api:// or malformed audience must be refused");
             assert!(
                 matches!(err, NexusError::Config(ref m) if m.contains("api://<client-id>")),
                 "audience={audience:?}: {err:?}"
             );
         }
-        azure_source_with(None, "api://11111111-2222-3333-4444-555555555555")
-            .expect("valid api://<guid> audience must be accepted");
+        azure_source_with(
+            None,
+            "api://11111111-2222-3333-4444-555555555555",
+            &env,
+            false,
+        )
+        .expect("valid api://<guid> audience must be accepted");
     }
 
     #[tokio::test]
-    async fn azure_prefers_the_federated_token_file() {
+    async fn azure_prefers_the_federated_token_file_for_non_api_audiences() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("federated-token");
         std::fs::write(&path, "federated-jwt\n").unwrap();
 
-        // No audience configured - it must still resolve, because the
-        // federated-file path involves no SDK-side resource string.
-        let source = azure_source_with(Some(path), "").expect("the federated file resolves");
+        let env = AzureEnv::default();
+        for audience in ["", DEFAULT_WIF_AUDIENCE, "https://management.azure.com"] {
+            let source = azure_source_with(Some(path.clone()), audience, &env, false)
+                .expect("the federated file resolves without Entra env vars");
+            assert!(matches!(
+                source,
+                ExchangeSource::Oidc(TokenSource::File {
+                    provider: WifProvider::Azure,
+                    ..
+                })
+            ));
+            let payload = source.payload().await.expect("payload");
+            assert_eq!(payload["oidc_token"], "federated-jwt");
+        }
+    }
+
+    #[tokio::test]
+    async fn azure_federated_file_with_api_audience_uses_entra_exchange() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("federated-token");
+        std::fs::write(&path, "aks-projected-jwt\n").unwrap();
+
+        let mut server = mockito::Server::new_async().await;
+        let m = server
+            .mock("POST", "/tenant-1/oauth2/v2.0/token")
+            .with_status(200)
+            .with_body(r#"{"access_token":"entra-v2-jwt"}"#)
+            .create_async()
+            .await;
+
+        let env = AzureEnv {
+            client_id: Some("client-1".into()),
+            tenant_id: Some("tenant-1".into()),
+            authority_host: Some(server.url()),
+        };
+        let source = azure_source_with(Some(path), "api://app-1", &env, true)
+            .expect("Entra source resolves");
+        assert!(matches!(
+            source,
+            ExchangeSource::Oidc(TokenSource::AzureEntra(_))
+        ));
         let payload = source.payload().await.expect("payload");
-        assert_eq!(payload["oidc_token"], "federated-jwt");
+        assert_eq!(payload["oidc_token"], "entra-v2-jwt");
+        m.assert_async().await;
     }
 
     #[tokio::test]
@@ -838,6 +924,8 @@ mod tests {
                 azure: false,
             },
             Some(dir.path().to_path_buf()),
+            &AzureEnv::default(),
+            false,
         )
         .await
         .expect("gcp must be selected");
@@ -862,6 +950,8 @@ mod tests {
                 azure: true,
             },
             Some(dir.path().to_path_buf()),
+            &AzureEnv::default(),
+            false,
         )
         .await
         .expect("azure must be selected");
@@ -872,6 +962,61 @@ mod tests {
             ),
             "azure IMDS must win over the developer credential"
         );
+    }
+
+    #[tokio::test]
+    async fn auto_detect_routes_azure_federated_file_through_entra_for_api_audience() {
+        let dir = tempfile::tempdir().unwrap();
+        let token_file = dir.path().join("azure-federated-token");
+        std::fs::write(&token_file, "aks-auto-jwt\n").unwrap();
+
+        let env = AzureEnv {
+            client_id: Some("client-1".into()),
+            tenant_id: Some("tenant-1".into()),
+            authority_host: Some("https://login.microsoftonline.com/".into()),
+        };
+
+        let resolved = auto_detect_with(
+            "api://app-1",
+            "svc.westyx.dev",
+            detect_token_file(&dir.path().join("absent"), None, Some(token_file.clone())),
+            &MetadataProbes::Fixed {
+                gcp: false,
+                azure: false,
+            },
+            None,
+            &env,
+            false,
+        )
+        .await
+        .expect("auto detect must resolve Azure Entra source");
+        assert!(matches!(
+            resolved,
+            ResolvedWif::Exchange(ExchangeSource::Oidc(TokenSource::AzureEntra(_)))
+        ));
+
+        // Non-api:// audience stays on the backward-compatible direct file path.
+        let direct = auto_detect_with(
+            "",
+            "svc.westyx.dev",
+            detect_token_file(&dir.path().join("absent"), None, Some(token_file)),
+            &MetadataProbes::Fixed {
+                gcp: false,
+                azure: false,
+            },
+            None,
+            &AzureEnv::default(),
+            false,
+        )
+        .await
+        .expect("auto detect must resolve direct Azure file source");
+        assert!(matches!(
+            direct,
+            ResolvedWif::Exchange(ExchangeSource::Oidc(TokenSource::File {
+                provider: WifProvider::Azure,
+                ..
+            }))
+        ));
     }
 
     /// A projected token file outranks everything, including a live metadata
@@ -891,6 +1036,8 @@ mod tests {
                 azure: true,
             },
             None,
+            &AzureEnv::default(),
+            false,
         )
         .await
         .expect("the file must be selected");
@@ -917,6 +1064,8 @@ mod tests {
                 azure: false,
             },
             Some(dir.path().to_path_buf()),
+            &AzureEnv::default(),
+            false,
         )
         .await
         .expect("the developer credential must be selected");
@@ -942,6 +1091,8 @@ mod tests {
                 azure: false,
             },
             Some(empty.path().to_path_buf()),
+            &AzureEnv::default(),
+            false,
         )
         .await
         .map(|_| ())
