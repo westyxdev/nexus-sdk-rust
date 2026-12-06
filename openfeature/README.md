@@ -8,8 +8,8 @@ The provider wraps an existing `NexusClient`: it opens no second connection and 
 
 ```toml
 [dependencies]
-westyx-nexus = "0.19.0-beta.1"
-westyx-nexus-openfeature = "0.19.0-beta.1"
+westyx-nexus = "0.19.0-beta.2"
+westyx-nexus-openfeature = "0.19.0-beta.2"
 open-feature = "0.3"
 ```
 
