@@ -298,13 +298,11 @@ impl IntoResolvedWif for crate::wif_developer::DevCredential {
 
 /// Auto-detect the provider by probing the environment in priority order:
 ///
-///  1. Kubernetes projected service-account token file
-///  2. AWS IRSA web-identity token file (`$AWS_WEB_IDENTITY_TOKEN_FILE` set
+///  1. AWS IRSA web-identity token file (`$AWS_WEB_IDENTITY_TOKEN_FILE` set
 ///     AND the file exists - a stale env var alone does not select AWS)
-///  3. Azure Workload Identity projected token file (routed through Entra ID
-///     `client_assertion` exchange when `audience` starts with `api://`; on
-///     AKS pods with a mounted Kubernetes token, select `WifProvider::Azure`
-///     explicitly)
+///  2. Azure Workload Identity projected token file (routed through Entra ID
+///     `client_assertion` exchange when `audience` starts with `api://`)
+///  3. Kubernetes projected service-account token file
 ///  4. GCE metadata server (live probe)
 ///  5. Azure IMDS (live probe; requires an explicit `api://<client-id>`
 ///     audience)
@@ -422,22 +420,25 @@ fn detect_token_file(
     aws_file: Option<PathBuf>,
     azure_file: Option<PathBuf>,
 ) -> Option<TokenSource> {
-    if k8s_path.exists() {
-        return Some(TokenSource::File {
-            path: k8s_path.to_path_buf(),
-            provider: WifProvider::Kubernetes,
-        });
-    }
     if let Some(path) = aws_file {
         return Some(TokenSource::File {
             path,
             provider: WifProvider::Aws,
         });
     }
-    azure_file.map(|path| TokenSource::File {
-        path,
-        provider: WifProvider::Azure,
-    })
+    if let Some(path) = azure_file {
+        return Some(TokenSource::File {
+            path,
+            provider: WifProvider::Azure,
+        });
+    }
+    if k8s_path.exists() {
+        return Some(TokenSource::File {
+            path: k8s_path.to_path_buf(),
+            provider: WifProvider::Kubernetes,
+        });
+    }
+    None
 }
 
 fn existing_env_path(var: &str) -> Option<PathBuf> {
@@ -851,20 +852,98 @@ mod tests {
     }
 
     #[test]
-    fn the_kubernetes_file_wins_over_every_later_probe() {
+    fn aws_and_azure_files_win_over_the_kubernetes_file() {
         let dir = tempfile::tempdir().unwrap();
         let k8s = dir.path().join("k8s-token");
         std::fs::write(&k8s, "k8s\n").unwrap();
         let aws = dir.path().join("aws-token");
         std::fs::write(&aws, "aws\n").unwrap();
+        let azure = dir.path().join("azure-token");
+        std::fs::write(&azure, "azure\n").unwrap();
 
-        let source = detect_token_file(&k8s, Some(aws), None).expect("kubernetes must be detected");
+        let source = detect_token_file(&k8s, Some(aws.clone()), Some(azure.clone()))
+            .expect("aws must outrank k8s and azure");
         assert!(matches!(
             source,
             TokenSource::File {
+                provider: WifProvider::Aws,
+                ref path,
+            } if path == &aws
+        ));
+
+        let azure_source =
+            detect_token_file(&k8s, None, Some(azure.clone())).expect("azure must outrank k8s");
+        assert!(matches!(
+            azure_source,
+            TokenSource::File {
+                provider: WifProvider::Azure,
+                ref path,
+            } if path == &azure
+        ));
+
+        let k8s_source = detect_token_file(&k8s, None, None)
+            .expect("kubernetes must be selected when aws and azure files are absent");
+        assert!(matches!(
+            k8s_source,
+            TokenSource::File {
                 provider: WifProvider::Kubernetes,
-                ..
-            }
+                ref path,
+            } if path == &k8s
+        ));
+    }
+
+    #[tokio::test]
+    async fn auto_detect_with_selects_aws_and_direct_azure_over_kubernetes() {
+        let dir = tempfile::tempdir().unwrap();
+        let k8s = dir.path().join("k8s-token");
+        std::fs::write(&k8s, "k8s\n").unwrap();
+        let aws = dir.path().join("aws-token");
+        std::fs::write(&aws, "aws\n").unwrap();
+        let azure = dir.path().join("azure-token");
+        std::fs::write(&azure, "azure\n").unwrap();
+
+        let resolved_aws = auto_detect_with(
+            "westyx-nexus",
+            "svc.westyx.dev",
+            detect_token_file(&k8s, Some(aws.clone()), Some(azure.clone())),
+            &MetadataProbes::Fixed {
+                gcp: false,
+                azure: false,
+            },
+            None,
+            &AzureEnv::default(),
+            false,
+        )
+        .await
+        .expect("aws must resolve");
+        assert!(matches!(
+            resolved_aws,
+            ResolvedWif::Exchange(ExchangeSource::Oidc(TokenSource::File {
+                provider: WifProvider::Aws,
+                ref path,
+            })) if path == &aws
+        ));
+
+        let resolved_azure = auto_detect_with(
+            "westyx-nexus",
+            "svc.westyx.dev",
+            detect_token_file(&k8s, None, Some(azure.clone())),
+            &MetadataProbes::Fixed {
+                gcp: false,
+                azure: false,
+            },
+            None,
+            &AzureEnv::default(),
+            false,
+        )
+        .await
+        .expect("direct azure must resolve");
+        assert!(matches!(
+            resolved_azure,
+            ResolvedWif::Exchange(ExchangeSource::Oidc(TokenSource::File {
+                provider: WifProvider::Azure,
+                ref path,
+            })) if path == &azure
         ));
     }
 
@@ -967,6 +1046,8 @@ mod tests {
     #[tokio::test]
     async fn auto_detect_routes_azure_federated_file_through_entra_for_api_audience() {
         let dir = tempfile::tempdir().unwrap();
+        let k8s_file = dir.path().join("k8s-token");
+        std::fs::write(&k8s_file, "k8s-sa-jwt\n").unwrap();
         let token_file = dir.path().join("azure-federated-token");
         std::fs::write(&token_file, "aks-auto-jwt\n").unwrap();
 
@@ -979,7 +1060,7 @@ mod tests {
         let resolved = auto_detect_with(
             "api://app-1",
             "svc.westyx.dev",
-            detect_token_file(&dir.path().join("absent"), None, Some(token_file.clone())),
+            detect_token_file(&k8s_file, None, Some(token_file.clone())),
             &MetadataProbes::Fixed {
                 gcp: false,
                 azure: false,
