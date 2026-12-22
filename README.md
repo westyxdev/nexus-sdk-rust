@@ -28,6 +28,22 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 Optional features: `blocking` (the synchronous surface) and `aws-iam` (the `aws_iam` WIF provider for
 non-EKS AWS compute).
 
+## Closed-network proxy and custom Root CA
+
+For Self-Hosted Nexus reachable only through a `wxnet` loopback or sidecar HTTP/1.1 `CONNECT` proxy
+(or behind a private Root CA), configure the SDK via `NexusConfig` or environment variables
+(`explicit config > env var`):
+
+| Env var | `NexusConfig` field | Default | Notes |
+|---|---|---|---|
+| `WESTYX_CLOSED_NETWORK` | `closed_network: Option<bool>` | unset (`false`) | Routes Nexus API, SSE, and token-exchange clients via `http://127.0.0.1:<proxy_port>` when no `proxy_url` resolves. `Some(false)` disables the proxy even if env vars are set. |
+| `WESTYX_PROXY_PORT` | `proxy_port: Option<u16>` | `24790` | Loopback proxy port in `1..=65535`; validated even when proxy mode is disabled. |
+| `WESTYX_PROXY_URL` | `proxy_url: Option<String>` | unset | Full `http://` proxy override (no userinfo, query, fragment, or non-root path). Combining an explicit `proxy_url` with `closed_network: Some(false)` fails closed. |
+| `WESTYX_CA_CERT` | `ca_cert_file: Option<PathBuf>` | unset | PEM bundle augmenting the default `rustls` root store. Usable with or without a proxy. |
+
+Proxy mode requires an `https://` Nexus endpoint (even for loopback). Neither proxy nor custom Root
+CA ever applies to cloud WIF metadata/IMDS or Azure Entra token-exchange clients.
+
 ## Quick start
 
 ```rust,no_run

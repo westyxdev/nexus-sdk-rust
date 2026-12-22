@@ -75,7 +75,10 @@ mod wif_source;
 pub mod blocking;
 
 pub use client::{LOG_STARTUP_ENV, NexusClient};
-pub use config::{NexusConfig, SERVICE_ENDPOINT_ENV, WifConfig, WifCredential, WifProvider};
+pub use config::{
+    CA_CERT_ENV, CLOSED_NETWORK_ENV, DEFAULT_PROXY_PORT, NexusConfig, PROXY_PORT_ENV,
+    PROXY_URL_ENV, SERVICE_ENDPOINT_ENV, WifConfig, WifCredential, WifProvider,
+};
 pub use errors::NexusError;
 pub use stream::StreamHandle;
 pub use sync_types::SyncError;

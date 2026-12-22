@@ -15,8 +15,8 @@ use crate::config::{ResolvedConfig, resolve};
 use crate::errors::NexusError;
 use crate::file_secrets::FileSecretStore;
 use crate::http::{
-    Endpoint, MAX_BODY, MAX_EXCHANGE_BODY, build_api_client, build_stream_client, map_status,
-    parse_retry_after, read_bounded, read_error_body,
+    Endpoint, MAX_BODY, MAX_EXCHANGE_BODY, build_api_client, build_stream_client,
+    load_ca_certificates, map_status, parse_retry_after, read_bounded, read_error_body,
 };
 use crate::stream::StreamHandle;
 use crate::sync_types::{SyncError, SyncSnapshot};
@@ -282,6 +282,18 @@ impl NexusClient {
         span.record("endpoint", resolved.host.as_str());
         span.record("key_type", resolved.key_type);
 
+        // Load and validate custom Root CA certs on the blocking pool before WIF
+        // discovery or HTTP requests so invalid bundles fail fast.
+        let ca_certs = match resolved.ca_cert_file.take() {
+            Some(path) => {
+                crate::wif_source::run_blocking(move || load_ca_certificates(&path)).await??
+            }
+            None => Vec::new(),
+        };
+
+        let http = build_api_client(resolved.proxy_url.as_deref(), &ca_certs)?;
+        let stream_http = build_stream_client(resolved.proxy_url.as_deref(), &ca_certs)?;
+
         let wif = match wif_override {
             Some(wif) => Some(wif),
             None => match resolved.wif.take() {
@@ -303,8 +315,8 @@ impl NexusClient {
             token_service_kind: Mutex::new(String::new()),
             ttl: resolved.ttl,
             cooldown: resolved.cooldown,
-            http: build_api_client()?,
-            stream_http: build_stream_client()?,
+            http,
+            stream_http,
             cache: Mutex::new(CacheState::empty()),
             snapshot_version: AtomicU64::new(0),
             session: Mutex::new(None),

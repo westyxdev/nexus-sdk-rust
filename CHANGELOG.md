@@ -1,5 +1,35 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **Closed-network HTTP/1.1 `CONNECT` proxy and custom Root CA support (`wxnet`):** added
+  `closed_network`, `proxy_port`, `proxy_url`, and `ca_cert_file` to `NexusConfig` (with env
+  constants `CLOSED_NETWORK_ENV` / `WESTYX_CLOSED_NETWORK`, `PROXY_PORT_ENV` / `WESTYX_PROXY_PORT`,
+  `PROXY_URL_ENV` / `WESTYX_PROXY_URL`, `CA_CERT_ENV` / `WESTYX_CA_CERT`, and
+  `DEFAULT_PROXY_PORT = 24790`).
+  - Follows ADR 0010 per-field precedence (`explicit config > env var`); `closed_network: Some(false)`
+    disables the proxy even when env vars are set, while combining `Some(false)` with an explicit
+    `proxy_url` fails closed.
+  - Enforces `http://`-only proxy URLs with no userinfo (redacted in `Debug` and error messages),
+    query, fragment, or non-root path, validates `proxy_port` (`1..=65535`) even when disabled, and
+    requires an `https://` Nexus endpoint when proxy mode is active.
+  - Calls `.no_proxy()` before `.proxy(...)` on Nexus API and SSE clients so explicit config
+    deterministically overrides ambient `HTTPS_PROXY`/`NO_PROXY`; merges custom Root CA bundles
+    via `Certificate::from_pem_bundle` and `tls_certs_merge` after a bounded regular-file read
+    (failing fast on missing, non-regular, oversized, empty, comment-only, or malformed files).
+  - Leaves WIF metadata/IMDS (`build_metadata_client`) and Azure Entra token-exchange
+    (`build_entra_token_client`) clients completely isolated from Nexus proxy and custom CA settings.
+
+### Changed
+
+- **Version bump to `0.20.0-beta.1` (unreleased):** adding public fields to `NexusConfig`
+  (without `#[non_exhaustive]`) requires a `0.x` minor bump for semver compatibility. Construct
+  `NexusConfig` with `..Default::default()` to remain insulated from future options.
+- **Note for `westyx dev run`:** `westyx dev run` sets `WESTYX_CLOSED_NETWORK=true` (plus an
+  ephemeral `WESTYX_PROXY_PORT`), which requires an `https://` `WESTYX_SERVICE_ENDPOINT`.
+
 ## [0.19.0-beta.2] - 2026-12-06
 
 Released in lockstep with `westyx-nexus-openfeature v0.19.0-beta.2`.
