@@ -588,19 +588,18 @@ fn resolve_ca_cert_file(
     Ok(read_trimmed_env(CA_CERT_ENV, env)?.map(PathBuf::from))
 }
 
-/// [`resolve`] with the variable reader injected, so tests never touch the process environment.
-pub(crate) fn resolve_with_env(
-    config: NexusConfig,
-    mut env: impl FnMut(&str) -> Result<Option<String>, NexusError>,
-) -> Result<ResolvedConfig, NexusError> {
-    let wif_enabled = config.wif.as_ref().is_some_and(|w| w.enabled);
+struct ResolvedEndpoint {
+    base: String,
+    host: String,
+    scheme: String,
+    source: &'static str,
+}
 
-    if config.api_key.trim().is_empty() && !wif_enabled {
-        return Err(NexusError::Config(
-            "`api_key` is empty and `wif.enabled` is false - one of the two is required".into(),
-        ));
-    }
-    let (endpoint, source) = endpoint_source(&config.endpoint, &mut env)?;
+fn resolve_endpoint(
+    raw_endpoint: &str,
+    env: &mut impl FnMut(&str) -> Result<Option<String>, NexusError>,
+) -> Result<ResolvedEndpoint, NexusError> {
+    let (endpoint, source) = endpoint_source(raw_endpoint, env)?;
     let base = endpoint.trim_end_matches('/').to_string();
     let parsed = url::Url::parse(&base).map_err(|e| {
         NexusError::Config(format!(
@@ -625,7 +624,6 @@ pub(crate) fn resolve_with_env(
             redact_url(&base)
         ))
     })?;
-
     // Credentials (API key, OIDC token, session JWT) travel on every request,
     // so only https is accepted (plain http is allowed solely for loopback).
     let scheme_ok = match parsed.scheme() {
@@ -639,65 +637,81 @@ pub(crate) fn resolve_with_env(
             redact_url(&base)
         )));
     }
+    // `Url::port` is None for default scheme ports, so `:443` is dropped and `:8443` kept.
+    let host = match parsed.port() {
+        Some(port) => format!("{bare_host}:{port}"),
+        None => bare_host,
+    };
+    Ok(ResolvedEndpoint {
+        base,
+        host,
+        scheme: parsed.scheme().to_string(),
+        source,
+    })
+}
 
+fn resolve_ttl(ttl: Option<Duration>) -> Result<Duration, NexusError> {
+    match ttl {
+        None => Ok(DEFAULT_TTL),
+        Some(t) if t < MIN_TTL => Err(NexusError::Config(format!(
+            "`ttl` is {t:?}, which is below the {MIN_TTL:?} minimum - a zero or sub-second TTL makes every read trigger a refresh"
+        ))),
+        Some(t) if t > MAX_TTL => Err(NexusError::Config(format!(
+            "`ttl` is {t:?}, which exceeds the {MAX_TTL:?} maximum"
+        ))),
+        Some(t) => Ok(t),
+    }
+}
+
+fn resolve_api_key(raw_key: &str) -> Result<(Option<SecretString>, &'static str), NexusError> {
+    let trimmed_key = raw_key.trim();
+    if trimmed_key.is_empty() {
+        return Ok((None, ""));
+    }
+    if reqwest::header::HeaderValue::from_str(trimmed_key).is_err() {
+        return Err(NexusError::Config(
+            "`api_key` contains invalid HTTP header characters (control characters or newlines)"
+                .into(),
+        ));
+    }
+    let kt = detect_key_type(trimmed_key);
+    Ok((
+        Some(SecretString::new(trimmed_key.to_owned().into_boxed_str())),
+        kt,
+    ))
+}
+
+/// [`resolve`] with the variable reader injected, so tests never touch the process environment.
+pub(crate) fn resolve_with_env(
+    config: NexusConfig,
+    mut env: impl FnMut(&str) -> Result<Option<String>, NexusError>,
+) -> Result<ResolvedConfig, NexusError> {
+    let wif_enabled = config.wif.as_ref().is_some_and(|w| w.enabled);
+
+    if config.api_key.trim().is_empty() && !wif_enabled {
+        return Err(NexusError::Config(
+            "`api_key` is empty and `wif.enabled` is false - one of the two is required".into(),
+        ));
+    }
+    let endpoint = resolve_endpoint(&config.endpoint, &mut env)?;
     let proxy_url = resolve_proxy_url(
         config.closed_network,
         config.proxy_port,
         config.proxy_url.as_deref(),
         &mut env,
     )?;
-    if proxy_url.is_some() && parsed.scheme() != "https" {
+    if proxy_url.is_some() && endpoint.scheme != "https" {
         return Err(NexusError::Config(format!(
-            "{source} must use https:// when closed-network proxy mode is active (got {})",
-            redact_url(&base)
+            "{} must use https:// when closed-network proxy mode is active (got {})",
+            endpoint.source,
+            redact_url(&endpoint.base)
         )));
     }
     let ca_cert_file = resolve_ca_cert_file(config.ca_cert_file, &mut env)?;
-
-    // The service identity: host plus a non-default port. `Url::port` is already
-    // None for the scheme's default, so `:443` is dropped and `:8443` kept. This
-    // is what the backend matches `X-Nexus-Server-ID` against (aws_iam) and what
-    // the developer credential is selected on - two local services on the same
-    // host differ only by port.
-    let host = match parsed.port() {
-        Some(port) => format!("{bare_host}:{port}"),
-        None => bare_host,
-    };
-
-    let ttl = match config.ttl {
-        None => DEFAULT_TTL,
-        Some(t) if t < MIN_TTL => {
-            return Err(NexusError::Config(format!(
-                "`ttl` is {t:?}, which is below the {MIN_TTL:?} minimum - a zero or sub-second TTL makes every read trigger a refresh"
-            )));
-        }
-        Some(t) if t > MAX_TTL => {
-            return Err(NexusError::Config(format!(
-                "`ttl` is {t:?}, which exceeds the {MAX_TTL:?} maximum"
-            )));
-        }
-        Some(t) => t,
-    };
-
+    let ttl = resolve_ttl(config.ttl)?;
     let cooldown = resolve_cooldown(config.sse_reconnect_cooldown.as_deref())?;
     let log_sync_errors = config.log_sync_errors.unwrap_or(true);
-
-    let trimmed_key = config.api_key.trim();
-    let (api_key, key_type) = if trimmed_key.is_empty() {
-        (None, "")
-    } else {
-        if reqwest::header::HeaderValue::from_str(trimmed_key).is_err() {
-            return Err(NexusError::Config(
-                "`api_key` contains invalid HTTP header characters (control characters or newlines)"
-                    .into(),
-            ));
-        }
-        let kt = detect_key_type(trimmed_key);
-        (
-            Some(SecretString::new(trimmed_key.to_owned().into_boxed_str())),
-            kt,
-        )
-    };
+    let (api_key, key_type) = resolve_api_key(&config.api_key)?;
 
     let wif = config.wif.filter(|w| w.enabled);
     if let Some(ref w) = wif {
@@ -705,8 +719,8 @@ pub(crate) fn resolve_with_env(
     }
 
     Ok(ResolvedConfig {
-        base,
-        host,
+        base: endpoint.base,
+        host: endpoint.host,
         api_key,
         key_type,
         ttl,
