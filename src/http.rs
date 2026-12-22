@@ -5,10 +5,12 @@
 //! disagreed with each other - `evaluate_ab` never mapped 429, the write paths
 //! never mapped 403, and the token exchange never mapped 402.
 
+use std::io::Read as _;
+use std::path::Path;
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use reqwest::{Client, Response, StatusCode};
+use reqwest::{Certificate, Client, ClientBuilder, Proxy, Response, StatusCode};
 
 use crate::errors::{ENVIRONMENT_DISABLED, NexusError, SERVICE_LOCKED};
 
@@ -56,6 +58,9 @@ pub(crate) const MAX_EXCHANGE_BODY: usize = 1024 * 1024;
 /// into memory.
 pub(crate) const MAX_METADATA_BODY: usize = 64 * 1024;
 
+/// Upper bound on a custom Root CA PEM bundle read from `WESTYX_CA_CERT`.
+const MAX_CA_CERT_FILE_BYTES: usize = 2 * 1024 * 1024;
+
 /// Upper bound on an error response body (read for its error code and a quarantine).
 const MAX_ERROR_BODY: usize = 64 * 1024;
 
@@ -95,11 +100,112 @@ fn nexus_default_headers() -> HeaderMap {
     headers
 }
 
+/// Read and parse a custom Root CA PEM bundle from a regular file.
+///
+/// Fails closed if the path is not a regular file, exceeds
+/// `MAX_CA_CERT_FILE_BYTES`, cannot be parsed, or yields zero certificates
+/// (e.g. an empty or comment-only file).
+pub(crate) fn load_ca_certificates(path: &Path) -> Result<Vec<Certificate>, NexusError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // O_NONBLOCK prevents opening a FIFO from hanging before `is_file()` rejects it.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|e| {
+        NexusError::Config(format!(
+            "cannot open custom CA certificate file {}: {e}",
+            path.display()
+        ))
+    })?;
+    if !file
+        .metadata()
+        .map_err(|e| {
+            NexusError::Config(format!(
+                "cannot stat custom CA certificate file {}: {e}",
+                path.display()
+            ))
+        })?
+        .is_file()
+    {
+        return Err(NexusError::Config(format!(
+            "custom CA certificate path {} is not a regular file",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_CA_CERT_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            NexusError::Config(format!(
+                "cannot read custom CA certificate file {}: {e}",
+                path.display()
+            ))
+        })?;
+    if bytes.len() > MAX_CA_CERT_FILE_BYTES {
+        return Err(NexusError::Config(format!(
+            "custom CA certificate file {} exceeds the {MAX_CA_CERT_FILE_BYTES} byte limit",
+            path.display()
+        )));
+    }
+    let certs = Certificate::from_pem_bundle(&bytes).map_err(|e| {
+        NexusError::Config(format!(
+            "invalid PEM bundle in custom CA certificate file {}: {e}",
+            path.display()
+        ))
+    })?;
+    if certs.is_empty() {
+        return Err(NexusError::Config(format!(
+            "custom CA certificate file {} contains no PEM certificates",
+            path.display()
+        )));
+    }
+    // reqwest 0.13 defers rustls X.509 parsing until ClientBuilder::build();
+    // disable ambient proxy env vars so unrelated proxy errors never mask CA validation.
+    Client::builder()
+        .no_proxy()
+        .tls_certs_merge(certs.iter().cloned())
+        .build()
+        .map_err(|e| {
+            NexusError::Config(format!(
+                "invalid certificate in custom CA certificate file {}: {e}",
+                path.display()
+            ))
+        })?;
+    Ok(certs)
+}
+
+/// Apply optional closed-network proxy and custom Root CA certificates to a
+/// Nexus client builder. When a proxy is active, `.no_proxy()` runs BEFORE
+/// `.proxy(...)` so explicit config deterministically overrides ambient
+/// `HTTPS_PROXY` / `NO_PROXY`.
+fn apply_network_options(
+    mut builder: ClientBuilder,
+    proxy_url: Option<&str>,
+    ca_certs: &[Certificate],
+) -> Result<ClientBuilder, NexusError> {
+    if let Some(url) = proxy_url {
+        let proxy = Proxy::all(url)
+            .map_err(|e| NexusError::Config(format!("invalid proxy URL configuration: {e}")))?;
+        builder = builder.no_proxy().proxy(proxy);
+    }
+    if !ca_certs.is_empty() {
+        // Merge into the default rustls root store rather than replacing it.
+        builder = builder.tls_certs_merge(ca_certs.iter().cloned());
+    }
+    Ok(builder)
+}
+
 /// The client used for `/v1/sync`, the write endpoints, AB evaluation and the
 /// token exchange. The SDK owns its pool rather than borrowing process-global
 /// state, and the pool has a finite idle lifetime.
-pub(crate) fn build_api_client() -> Result<Client, NexusError> {
-    Client::builder()
+pub(crate) fn build_api_client(
+    proxy_url: Option<&str>,
+    ca_certs: &[Certificate],
+) -> Result<Client, NexusError> {
+    let builder = Client::builder()
         .timeout(REQUEST_TIMEOUT)
         .connect_timeout(CONNECT_TIMEOUT)
         .pool_idle_timeout(Some(POOL_IDLE_TIMEOUT))
@@ -107,7 +213,8 @@ pub(crate) fn build_api_client() -> Result<Client, NexusError> {
         // session token to a host other than the one configured.
         .redirect(reqwest::redirect::Policy::none())
         .default_headers(nexus_default_headers())
-        .user_agent(user_agent())
+        .user_agent(user_agent());
+    apply_network_options(builder, proxy_url, ca_certs)?
         .build()
         .map_err(NexusError::transport)
 }
@@ -115,8 +222,11 @@ pub(crate) fn build_api_client() -> Result<Client, NexusError> {
 /// The SSE client: no total deadline (the connection is long-lived by design)
 /// but a connect deadline and a read deadline that resets on every byte,
 /// including keepalive comments.
-pub(crate) fn build_stream_client() -> Result<Client, NexusError> {
-    Client::builder()
+pub(crate) fn build_stream_client(
+    proxy_url: Option<&str>,
+    ca_certs: &[Certificate],
+) -> Result<Client, NexusError> {
+    let builder = Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(STREAM_IDLE_TIMEOUT)
         .pool_idle_timeout(Some(POOL_IDLE_TIMEOUT))
@@ -124,7 +234,8 @@ pub(crate) fn build_stream_client() -> Result<Client, NexusError> {
         // another host.
         .redirect(reqwest::redirect::Policy::none())
         .default_headers(nexus_default_headers())
-        .user_agent(user_agent())
+        .user_agent(user_agent());
+    apply_network_options(builder, proxy_url, ca_certs)?
         .build()
         .map_err(NexusError::transport)
 }
@@ -471,5 +582,152 @@ mod tests {
         assert!(msg.contains("secret write"), "{msg}");
         assert!(msg.contains("418"), "{msg}");
         assert!(!msg.contains("SENSITIVE"), "{msg}");
+    }
+
+    fn make_ephemeral_ca_and_leaf(
+        san: &str,
+    ) -> (
+        String,
+        rustls_pki_types::CertificateDer<'static>,
+        rustls_pki_types::PrivateKeyDer<'static>,
+    ) {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+        use rustls_pki_types::PrivatePkcs8KeyDer;
+
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = Issuer::from_params(&ca_params, &ca_key);
+
+        let leaf_params = CertificateParams::new(vec![san.to_string()]).unwrap();
+        let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+        let leaf_key_der = rustls_pki_types::PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            leaf_key.serialize_der(),
+        ));
+        (ca_cert.pem(), leaf_cert.der().clone(), leaf_key_der)
+    }
+
+    #[test]
+    fn load_ca_certificates_validates_bundle_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.pem");
+        assert!(matches!(
+            load_ca_certificates(&missing),
+            Err(NexusError::Config(_))
+        ));
+        assert!(matches!(
+            load_ca_certificates(dir.path()),
+            Err(NexusError::Config(_))
+        ));
+
+        let empty = dir.path().join("empty.pem");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(matches!(
+            load_ca_certificates(&empty),
+            Err(NexusError::Config(_))
+        ));
+
+        let comment_only = dir.path().join("comment.pem");
+        std::fs::write(&comment_only, b"# just a comment\n").unwrap();
+        assert!(matches!(
+            load_ca_certificates(&comment_only),
+            Err(NexusError::Config(_))
+        ));
+
+        let malformed = dir.path().join("bad.pem");
+        std::fs::write(
+            &malformed,
+            b"-----BEGIN CERTIFICATE-----\nnot-base64\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            load_ca_certificates(&malformed),
+            Err(NexusError::Config(_))
+        ));
+
+        let (ca_pem, _, _) = make_ephemeral_ca_and_leaf("127.0.0.1");
+        let valid = dir.path().join("ca.pem");
+        std::fs::write(&valid, ca_pem.as_bytes()).unwrap();
+        assert_eq!(load_ca_certificates(&valid).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn wif_metadata_and_entra_clients_do_not_trust_nexus_custom_ca() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
+
+        let (ca_pem, leaf_der, leaf_key) = make_ephemeral_ca_and_leaf("127.0.0.1");
+        let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![leaf_der], leaf_key)
+        .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acceptor.accept(tcp).await {
+                        let mut buf = [0u8; 1024];
+                        let _ = tls.read(&mut buf).await;
+                        let _ = tls
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                            .await;
+                        let _ = tls.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        let ca_certs = Certificate::from_pem_bundle(ca_pem.as_bytes()).unwrap();
+        let url = format!("https://127.0.0.1:{}/", addr.port());
+
+        let api_client = build_api_client(None, &ca_certs).unwrap();
+        assert_eq!(
+            api_client
+                .get(&url)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "ok"
+        );
+
+        let stream_client = build_stream_client(None, &ca_certs).unwrap();
+        assert_eq!(
+            stream_client
+                .get(&url)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "ok"
+        );
+
+        let metadata_client = build_metadata_client().unwrap();
+        assert!(metadata_client.get(&url).send().await.is_err());
+
+        let entra_client = build_entra_token_client().unwrap();
+        assert!(entra_client.get(&url).send().await.is_err());
+
+        server.abort();
     }
 }

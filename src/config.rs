@@ -6,6 +6,7 @@
 //! the mistake is visible immediately instead of resurfacing days later as
 //! unexplained load or a stalled stream.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -183,6 +184,22 @@ impl std::fmt::Debug for WifCredential {
 /// `westyx dev run` sets it to the endpoint of the script's service.
 pub const SERVICE_ENDPOINT_ENV: &str = "WESTYX_SERVICE_ENDPOINT";
 
+/// The environment variable [`NexusConfig::closed_network`] falls back to when `None`.
+pub const CLOSED_NETWORK_ENV: &str = "WESTYX_CLOSED_NETWORK";
+
+/// The environment variable [`NexusConfig::proxy_port`] falls back to when `None`.
+pub const PROXY_PORT_ENV: &str = "WESTYX_PROXY_PORT";
+
+/// The environment variable [`NexusConfig::proxy_url`] falls back to when unset.
+pub const PROXY_URL_ENV: &str = "WESTYX_PROXY_URL";
+
+/// The environment variable [`NexusConfig::ca_cert_file`] falls back to when unset.
+pub const CA_CERT_ENV: &str = "WESTYX_CA_CERT";
+
+/// Default loopback HTTP/1.1 `CONNECT` proxy port used when closed-network mode
+/// is enabled without an explicit [`NexusConfig::proxy_url`] or [`NexusConfig::proxy_port`].
+pub const DEFAULT_PROXY_PORT: u16 = 24790;
+
 /// Configuration for creating a [`crate::NexusClient`].
 ///
 /// It implements [`Default`], so construct it with struct-update syntax and a
@@ -231,6 +248,30 @@ pub struct NexusConfig {
     /// `Some(false)` keeps the list in [`crate::NexusClient::sync_errors`]
     /// without the warnings.
     pub log_sync_errors: Option<bool>,
+
+    /// Enable closed-network mode, routing Nexus HTTP/SSE traffic through a
+    /// local HTTP/1.1 `CONNECT` proxy (`http://127.0.0.1:<proxy_port>` unless
+    /// a proxy URL is resolved). When `None`, read from [`CLOSED_NETWORK_ENV`].
+    /// `Some(false)` disables the Nexus proxy even if environment variables are
+    /// set (combining `Some(false)` with an explicit `proxy_url` is rejected).
+    pub closed_network: Option<bool>,
+
+    /// Loopback HTTP/1.1 `CONNECT` proxy port in `1..=65535` (defaults to
+    /// [`DEFAULT_PROXY_PORT`]). When `None`, read from [`PROXY_PORT_ENV`].
+    /// Validated even when proxy mode is disabled or `proxy_url` is set.
+    pub proxy_port: Option<u16>,
+
+    /// Full HTTP/1.1 `CONNECT` proxy URL override (e.g.
+    /// `http://wxnet-sidecar:24790`). Only `http://` without userinfo, query,
+    /// fragment, or non-root path is accepted. When unset or blank, read from
+    /// [`PROXY_URL_ENV`]. Applies exclusively to Nexus API, SSE, and token
+    /// exchange clients and requires an `https://` Nexus endpoint.
+    pub proxy_url: Option<String>,
+
+    /// Path to a PEM bundle of custom Root CA certificates that augment the
+    /// default `rustls` root store for Nexus HTTPS connections. Usable both
+    /// with and without a proxy. When unset or blank, read from [`CA_CERT_ENV`].
+    pub ca_cert_file: Option<PathBuf>,
 }
 
 /// Workload Identity Federation configuration.
@@ -292,20 +333,32 @@ impl std::fmt::Debug for NexusConfig {
             .field("wif", &self.wif)
             .field("sse_reconnect_cooldown", &self.sse_reconnect_cooldown)
             .field("log_sync_errors", &self.log_sync_errors)
+            .field("closed_network", &self.closed_network)
+            .field("proxy_port", &self.proxy_port)
+            .field("proxy_url", &self.proxy_url.as_deref().map(redact_url))
+            .field("ca_cert_file", &self.ca_cert_file)
             .finish()
     }
 }
 
 /// Strip any embedded userinfo from a URL before rendering it in diagnostics or errors.
 pub(crate) fn redact_url(raw: &str) -> String {
-    match url::Url::parse(raw.trim()) {
-        Ok(mut parsed) if !parsed.username().is_empty() || parsed.password().is_some() => {
-            let _ = parsed.set_username("REDACTED");
-            let _ = parsed.set_password(None);
-            parsed.to_string()
-        }
-        _ => raw.to_string(),
+    let trimmed = raw.trim();
+    if let Ok(mut parsed) = url::Url::parse(trimmed)
+        && (!parsed.username().is_empty() || parsed.password().is_some())
+    {
+        let _ = parsed.set_username("REDACTED");
+        let _ = parsed.set_password(None);
+        return parsed.to_string();
     }
+    // Fallback for malformed URLs (e.g. `http://user:pass@:badport`) so userinfo never leaks.
+    let prefix_end = trimmed.find("://").map(|i| i + 3).unwrap_or(0);
+    let rest = &trimmed[prefix_end..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    if let Some(at) = rest[..authority_end].rfind('@') {
+        return format!("{}REDACTED{}", &trimmed[..prefix_end], &rest[at..]);
+    }
+    raw.to_string()
 }
 
 /// Renders a credential's presence without revealing any of it.
@@ -327,6 +380,8 @@ pub(crate) struct ResolvedConfig {
     pub cooldown: Vec<Duration>,
     pub wif: Option<WifConfig>,
     pub log_sync_errors: bool,
+    pub proxy_url: Option<String>,
+    pub ca_cert_file: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for ResolvedConfig {
@@ -337,40 +392,49 @@ impl std::fmt::Debug for ResolvedConfig {
             .field("ttl", &self.ttl)
             .field("cooldown", &self.cooldown)
             .field("wif", &self.wif.is_some())
+            .field("proxy_url", &self.proxy_url.as_deref().map(redact_url))
+            .field("ca_cert_file", &self.ca_cert_file)
             .finish_non_exhaustive()
     }
 }
 
 /// Validate and resolve a [`NexusConfig`].
 pub(crate) fn resolve(config: NexusConfig) -> Result<ResolvedConfig, NexusError> {
-    resolve_with_env(config, service_endpoint_from_env)
+    resolve_with_env(config, read_env_var)
 }
 
-/// Reads [`SERVICE_ENDPOINT_ENV`]; a value that is not UTF-8 is an error, not "unset".
-fn service_endpoint_from_env() -> Result<Option<String>, NexusError> {
-    match std::env::var(SERVICE_ENDPOINT_ENV) {
+/// Reads an environment variable; a value that is not UTF-8 is an error, not "unset".
+fn read_env_var(name: &str) -> Result<Option<String>, NexusError> {
+    match std::env::var(name) {
         Ok(value) => Ok(Some(value)),
         Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => Err(NexusError::Config(format!(
-            "{SERVICE_ENDPOINT_ENV} is not valid UTF-8"
-        ))),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(NexusError::Config(format!("{name} is not valid UTF-8")))
+        }
     }
+}
+
+/// Reads a trimmed, non-empty environment variable value.
+fn read_trimmed_env(
+    name: &str,
+    env: &mut impl FnMut(&str) -> Result<Option<String>, NexusError>,
+) -> Result<Option<String>, NexusError> {
+    Ok(env(name)?
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty()))
 }
 
 /// The endpoint and the name of its source: the field when it is set, else the
 /// trimmed variable, which `env` reads only in that case.
 fn endpoint_source(
     field: &str,
-    env: impl FnOnce() -> Result<Option<String>, NexusError>,
+    env: &mut impl FnMut(&str) -> Result<Option<String>, NexusError>,
 ) -> Result<(String, &'static str), NexusError> {
     let field = field.trim();
     if !field.is_empty() {
         return Ok((field.to_string(), "`endpoint`"));
     }
-    match env()?
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-    {
+    match read_trimmed_env(SERVICE_ENDPOINT_ENV, env)? {
         Some(value) => Ok((value, SERVICE_ENDPOINT_ENV)),
         None => Err(NexusError::Config(format!(
             "`endpoint` is required - set it in NexusConfig or set {SERVICE_ENDPOINT_ENV}"
@@ -378,10 +442,156 @@ fn endpoint_source(
     }
 }
 
-/// [`resolve`] with the variable's reader injected, so tests never touch the process environment.
+/// Resolve and validate `proxy_port` (always evaluated even when proxy is disabled).
+fn resolve_proxy_port(
+    field: Option<u16>,
+    env: &mut impl FnMut(&str) -> Result<Option<String>, NexusError>,
+) -> Result<u16, NexusError> {
+    if let Some(port) = field {
+        if port == 0 {
+            return Err(NexusError::Config(
+                "`proxy_port` must be in the range 1..=65535 (got 0)".into(),
+            ));
+        }
+        return Ok(port);
+    }
+    let Some(raw) = read_trimmed_env(PROXY_PORT_ENV, env)? else {
+        return Ok(DEFAULT_PROXY_PORT);
+    };
+    let port: u16 = raw.parse().map_err(|_| {
+        NexusError::Config(format!(
+            "{PROXY_PORT_ENV} must be an integer in the range 1..=65535 (got {raw:?})"
+        ))
+    })?;
+    if port == 0 {
+        return Err(NexusError::Config(format!(
+            "{PROXY_PORT_ENV} must be in the range 1..=65535 (got 0)"
+        )));
+    }
+    Ok(port)
+}
+
+/// Resolve `closed_network` from [`CLOSED_NETWORK_ENV`] when the field is `None`.
+fn parse_closed_network_env(
+    env: &mut impl FnMut(&str) -> Result<Option<String>, NexusError>,
+) -> Result<Option<bool>, NexusError> {
+    let Some(raw) = read_trimmed_env(CLOSED_NETWORK_ENV, env)? else {
+        return Ok(None);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(Some(true)),
+        "false" | "0" | "no" | "off" => Ok(Some(false)),
+        _ => Err(NexusError::Config(format!(
+            "{CLOSED_NETWORK_ENV} must be a boolean (got {raw:?})"
+        ))),
+    }
+}
+
+/// Validate a proxy URL: `http://` only, non-empty host, non-zero port if
+/// specified, no userinfo, no query, no fragment, and no non-root path.
+fn validate_proxy_url(raw: &str, source: &str) -> Result<String, NexusError> {
+    let parsed = url::Url::parse(raw).map_err(|e| {
+        NexusError::Config(format!(
+            "{source} is not a valid URL ({}): {e}",
+            redact_url(raw)
+        ))
+    })?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(NexusError::Config(format!(
+            "{source} must not contain embedded credentials (userinfo)"
+        )));
+    }
+    if parsed.scheme() != "http" {
+        return Err(NexusError::Config(format!(
+            "{source} must use http:// (got {})",
+            redact_url(raw)
+        )));
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(NexusError::Config(format!(
+            "{source} has no host component ({})",
+            redact_url(raw)
+        )));
+    }
+    if parsed.port() == Some(0) {
+        return Err(NexusError::Config(format!(
+            "{source} port must be in the range 1..=65535 (got 0)"
+        )));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(NexusError::Config(format!(
+            "{source} must not contain a query string or fragment ({})",
+            redact_url(raw)
+        )));
+    }
+    if !parsed.path().is_empty() && parsed.path() != "/" {
+        return Err(NexusError::Config(format!(
+            "{source} must not contain a path ({})",
+            redact_url(raw)
+        )));
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
+/// Resolve the effective Nexus proxy URL using ADR 0010 per-field precedence.
+fn resolve_proxy_url(
+    closed_network: Option<bool>,
+    proxy_port: Option<u16>,
+    proxy_url: Option<&str>,
+    env: &mut impl FnMut(&str) -> Result<Option<String>, NexusError>,
+) -> Result<Option<String>, NexusError> {
+    // Always validate proxy_port and env closed_network even when proxy_url is set.
+    let port = resolve_proxy_port(proxy_port, env)?;
+    let env_closed_network = if closed_network.is_none() {
+        parse_closed_network_env(env)?
+    } else {
+        None
+    };
+    let explicit_proxy_url = proxy_url.map(str::trim).filter(|s| !s.is_empty());
+
+    if explicit_proxy_url.is_some() && closed_network == Some(false) {
+        return Err(NexusError::Config(
+            "`proxy_url` cannot be combined with `closed_network: Some(false)`".into(),
+        ));
+    }
+    if closed_network == Some(false) {
+        return Ok(None);
+    }
+    if let Some(raw) = explicit_proxy_url {
+        return validate_proxy_url(raw, "`proxy_url`").map(Some);
+    }
+    if let Some(raw) = read_trimmed_env(PROXY_URL_ENV, env)? {
+        return validate_proxy_url(&raw, PROXY_URL_ENV).map(Some);
+    }
+    if closed_network.or(env_closed_network).unwrap_or(false) {
+        return Ok(Some(format!("http://127.0.0.1:{port}")));
+    }
+    Ok(None)
+}
+
+/// Resolve `ca_cert_file` from the explicit field (blank counts as unset) or [`CA_CERT_ENV`].
+fn resolve_ca_cert_file(
+    field: Option<PathBuf>,
+    env: &mut impl FnMut(&str) -> Result<Option<String>, NexusError>,
+) -> Result<Option<PathBuf>, NexusError> {
+    if let Some(path) = field {
+        match path.to_str() {
+            Some(s) => {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Ok(Some(PathBuf::from(trimmed)));
+                }
+            }
+            None => return Ok(Some(path)),
+        }
+    }
+    Ok(read_trimmed_env(CA_CERT_ENV, env)?.map(PathBuf::from))
+}
+
+/// [`resolve`] with the variable reader injected, so tests never touch the process environment.
 pub(crate) fn resolve_with_env(
     config: NexusConfig,
-    env: impl FnOnce() -> Result<Option<String>, NexusError>,
+    mut env: impl FnMut(&str) -> Result<Option<String>, NexusError>,
 ) -> Result<ResolvedConfig, NexusError> {
     let wif_enabled = config.wif.as_ref().is_some_and(|w| w.enabled);
 
@@ -390,7 +600,7 @@ pub(crate) fn resolve_with_env(
             "`api_key` is empty and `wif.enabled` is false - one of the two is required".into(),
         ));
     }
-    let (endpoint, source) = endpoint_source(&config.endpoint, env)?;
+    let (endpoint, source) = endpoint_source(&config.endpoint, &mut env)?;
     let base = endpoint.trim_end_matches('/').to_string();
     let parsed = url::Url::parse(&base).map_err(|e| {
         NexusError::Config(format!(
@@ -429,6 +639,20 @@ pub(crate) fn resolve_with_env(
             redact_url(&base)
         )));
     }
+
+    let proxy_url = resolve_proxy_url(
+        config.closed_network,
+        config.proxy_port,
+        config.proxy_url.as_deref(),
+        &mut env,
+    )?;
+    if proxy_url.is_some() && parsed.scheme() != "https" {
+        return Err(NexusError::Config(format!(
+            "{source} must use https:// when closed-network proxy mode is active (got {})",
+            redact_url(&base)
+        )));
+    }
+    let ca_cert_file = resolve_ca_cert_file(config.ca_cert_file, &mut env)?;
 
     // The service identity: host plus a non-default port. `Url::port` is already
     // None for the scheme's default, so `:443` is dropped and `:8443` kept. This
@@ -489,6 +713,8 @@ pub(crate) fn resolve_with_env(
         cooldown,
         wif,
         log_sync_errors,
+        proxy_url,
+        ca_cert_file,
     })
 }
 
@@ -639,9 +865,26 @@ mod tests {
         }
     }
 
-    fn env_of(value: &str) -> impl FnOnce() -> Result<Option<String>, NexusError> {
+    fn env_of(value: &str) -> impl FnMut(&str) -> Result<Option<String>, NexusError> {
         let value = value.to_string();
-        move || Ok(Some(value))
+        move |name| {
+            if name == SERVICE_ENDPOINT_ENV {
+                Ok(Some(value.clone()))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    fn env_map<'a>(
+        pairs: &'a [(&'a str, &'a str)],
+    ) -> impl FnMut(&str) -> Result<Option<String>, NexusError> + 'a {
+        move |name| {
+            Ok(pairs
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| (*v).to_string()))
+        }
     }
 
     fn keyed(endpoint: &str) -> NexusConfig {
@@ -676,8 +919,11 @@ mod tests {
 
     #[test]
     fn the_field_wins_and_the_variable_is_not_read() {
-        let resolved = resolve_with_env(keyed("https://field.westyx.dev"), || {
-            panic!("the variable must not be read when the field is set")
+        let resolved = resolve_with_env(keyed("https://field.westyx.dev"), |name| {
+            if name == SERVICE_ENDPOINT_ENV {
+                panic!("the variable must not be read when the field is set")
+            }
+            Ok(None)
         })
         .expect("the field is used");
         assert_eq!(resolved.host, "field.westyx.dev");
@@ -692,7 +938,7 @@ mod tests {
 
     #[test]
     fn endpoint_errors_name_their_source() {
-        let unset = || Ok(None);
+        let unset = |_: &str| Ok(None);
         assert_eq!(
             config_error(resolve_with_env(keyed(""), unset)),
             "`endpoint` is required - set it in NexusConfig or set WESTYX_SERVICE_ENDPOINT"
@@ -730,10 +976,14 @@ mod tests {
 
     #[test]
     fn a_variable_that_cannot_be_read_is_an_error_not_unset() {
-        let unreadable = || {
-            Err(NexusError::Config(format!(
-                "{SERVICE_ENDPOINT_ENV} is not valid UTF-8"
-            )))
+        let unreadable = |name: &str| {
+            if name == SERVICE_ENDPOINT_ENV {
+                Err(NexusError::Config(format!(
+                    "{SERVICE_ENDPOINT_ENV} is not valid UTF-8"
+                )))
+            } else {
+                Ok(None)
+            }
         };
         let message = config_error(resolve_with_env(keyed(""), unreadable));
         assert_eq!(message, "WESTYX_SERVICE_ENDPOINT is not valid UTF-8");
@@ -1100,5 +1350,250 @@ mod tests {
         })
         .expect_err("no credential must be rejected");
         assert!(matches!(err, NexusError::Config(_)), "{err}");
+    }
+
+    #[test]
+    fn closed_network_precedence_follows_adr_0010() {
+        // Explicit closed_network: Some(false) disables proxy even when env vars are set.
+        let disabled = resolve_with_env(
+            NexusConfig {
+                closed_network: Some(false),
+                ..base_config()
+            },
+            env_map(&[
+                (CLOSED_NETWORK_ENV, "true"),
+                (PROXY_URL_ENV, "http://wxnet-sidecar:24790"),
+            ]),
+        )
+        .expect("explicit false disables proxy");
+        assert_eq!(disabled.proxy_url, None);
+
+        // Explicit proxy_url + closed_network: Some(false) fails closed.
+        let conflict = config_error(resolve_with_env(
+            NexusConfig {
+                closed_network: Some(false),
+                proxy_url: Some("http://wxnet-sidecar:24790".into()),
+                ..base_config()
+            },
+            env_map(&[]),
+        ));
+        assert!(conflict.contains("proxy_url"), "{conflict}");
+
+        // Explicit closed_network: Some(true) still honors env WESTYX_PROXY_URL.
+        let env_proxy = resolve_with_env(
+            NexusConfig {
+                closed_network: Some(true),
+                ..base_config()
+            },
+            env_map(&[(PROXY_URL_ENV, "  http://wxnet-sidecar:24790/  ")]),
+        )
+        .expect("env proxy URL wins over default loopback");
+        assert_eq!(
+            env_proxy.proxy_url.as_deref(),
+            Some("http://wxnet-sidecar:24790")
+        );
+
+        // Explicit proxy_url overrides env WESTYX_PROXY_URL.
+        let explicit_proxy = resolve_with_env(
+            NexusConfig {
+                proxy_url: Some("http://127.0.0.1:24999/".into()),
+                ..base_config()
+            },
+            env_map(&[(PROXY_URL_ENV, "http://other:24790")]),
+        )
+        .expect("explicit proxy_url wins");
+        assert_eq!(
+            explicit_proxy.proxy_url.as_deref(),
+            Some("http://127.0.0.1:24999")
+        );
+
+        // closed_network: true without proxy_url uses default port or proxy_port.
+        let default_port = resolve_with_env(
+            NexusConfig {
+                closed_network: None,
+                ..base_config()
+            },
+            env_map(&[(CLOSED_NETWORK_ENV, "  TRUE ")]),
+        )
+        .expect("env closed network true");
+        assert_eq!(
+            default_port.proxy_url.as_deref(),
+            Some("http://127.0.0.1:24790")
+        );
+
+        let custom_port = resolve_with_env(
+            NexusConfig {
+                closed_network: Some(true),
+                proxy_port: Some(18080),
+                ..base_config()
+            },
+            env_map(&[(PROXY_PORT_ENV, "9999")]),
+        )
+        .expect("explicit proxy_port wins");
+        assert_eq!(
+            custom_port.proxy_url.as_deref(),
+            Some("http://127.0.0.1:18080")
+        );
+
+        let env_port = resolve_with_env(
+            NexusConfig {
+                closed_network: Some(true),
+                ..base_config()
+            },
+            env_map(&[(PROXY_PORT_ENV, "  19090  ")]),
+        )
+        .expect("env proxy_port");
+        assert_eq!(
+            env_port.proxy_url.as_deref(),
+            Some("http://127.0.0.1:19090")
+        );
+    }
+
+    #[test]
+    fn proxy_port_and_bool_errors_fail_closed_even_when_disabled() {
+        assert!(
+            config_error(resolve_with_env(
+                NexusConfig {
+                    closed_network: Some(false),
+                    proxy_port: Some(0),
+                    ..base_config()
+                },
+                env_map(&[]),
+            ))
+            .contains("proxy_port")
+        );
+        for bad_port in ["0", "65536", "-1", "abc"] {
+            assert!(
+                config_error(resolve_with_env(
+                    NexusConfig {
+                        closed_network: Some(false),
+                        ..base_config()
+                    },
+                    env_map(&[(PROXY_PORT_ENV, bad_port)]),
+                ))
+                .contains(PROXY_PORT_ENV),
+                "bad port {bad_port:?} must fail"
+            );
+        }
+        assert!(
+            config_error(resolve_with_env(
+                base_config(),
+                env_map(&[(CLOSED_NETWORK_ENV, "maybe")]),
+            ))
+            .contains(CLOSED_NETWORK_ENV)
+        );
+        // Invalid WESTYX_CLOSED_NETWORK must still fail closed when WESTYX_PROXY_URL is set.
+        assert!(
+            config_error(resolve_with_env(
+                base_config(),
+                env_map(&[
+                    (CLOSED_NETWORK_ENV, "maybe"),
+                    (PROXY_URL_ENV, "http://wxnet-sidecar:24790"),
+                ]),
+            ))
+            .contains(CLOSED_NETWORK_ENV)
+        );
+        // Env WESTYX_PROXY_URL implicitly enables proxy mode when config.closed_network is None.
+        let env_proxy_wins = resolve_with_env(
+            base_config(),
+            env_map(&[
+                (CLOSED_NETWORK_ENV, "false"),
+                (PROXY_URL_ENV, "http://wxnet-sidecar:24790"),
+            ]),
+        )
+        .expect("WESTYX_PROXY_URL implicitly enables proxy mode");
+        assert_eq!(
+            env_proxy_wins.proxy_url.as_deref(),
+            Some("http://wxnet-sidecar:24790")
+        );
+    }
+
+    #[test]
+    fn proxy_url_validation_rejects_bad_urls_and_redacts_userinfo() {
+        for bad in [
+            "https://wxnet-sidecar:24790",
+            "socks5://wxnet-sidecar:1080",
+            "http://wxnet-sidecar:0",
+            "http://wxnet-sidecar:24790/path",
+            "http://wxnet-sidecar:24790?a=1",
+            "http://wxnet-sidecar:24790#frag",
+            "not-a-url",
+        ] {
+            assert!(
+                matches!(
+                    resolve_with_env(
+                        NexusConfig {
+                            proxy_url: Some(bad.into()),
+                            ..base_config()
+                        },
+                        env_map(&[]),
+                    ),
+                    Err(NexusError::Config(_))
+                ),
+                "expected rejection for {bad}"
+            );
+        }
+
+        for userinfo_url in [
+            "http://alice:topsecret@wxnet-sidecar:24790",
+            "http://alice:topsecret@:badport",
+        ] {
+            let cfg = NexusConfig {
+                proxy_url: Some(userinfo_url.into()),
+                ..base_config()
+            };
+            let dbg = format!("{cfg:?}");
+            assert!(
+                !dbg.contains("topsecret") && !dbg.contains("alice"),
+                "Debug leaked userinfo: {dbg}"
+            );
+            let msg = config_error(resolve_with_env(cfg, env_map(&[])));
+            assert!(
+                !msg.contains("topsecret") && !msg.contains("alice"),
+                "Error leaked userinfo: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_https_endpoint_with_active_proxy_fails_closed() {
+        let msg = config_error(resolve_with_env(
+            NexusConfig {
+                endpoint: "http://127.0.0.1:8080".into(),
+                closed_network: Some(true),
+                ..base_config()
+            },
+            env_map(&[]),
+        ));
+        assert!(msg.contains("https://"), "{msg}");
+    }
+
+    #[test]
+    fn ca_cert_file_trims_and_falls_back_to_env() {
+        let from_env = resolve_with_env(
+            NexusConfig {
+                ca_cert_file: Some(PathBuf::from("   ")),
+                ..base_config()
+            },
+            env_map(&[(CA_CERT_ENV, "  /etc/wxnet/ca.pem  ")]),
+        )
+        .expect("env ca cert");
+        assert_eq!(
+            from_env.ca_cert_file.as_deref(),
+            Some(std::path::Path::new("/etc/wxnet/ca.pem"))
+        );
+
+        let from_field = resolve_with_env(
+            NexusConfig {
+                ca_cert_file: Some(PathBuf::from("  /custom/ca.pem  ")),
+                ..base_config()
+            },
+            env_map(&[(CA_CERT_ENV, "/etc/wxnet/ca.pem")]),
+        )
+        .expect("field ca cert");
+        assert_eq!(
+            from_field.ca_cert_file.as_deref(),
+            Some(std::path::Path::new("/custom/ca.pem"))
+        );
     }
 }
