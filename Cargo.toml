@@ -120,6 +120,10 @@ url = "2.5.9"
 # Not used directly: pins the floor of a transitive dep (via sharded-slab,
 # via tracing-subscriber) whose own "1" floor is the broken pre-hygiene 1.0.0.
 lazy_static = "1.1.0"
+# Not used directly: pins the floor above num-bigint 0.4.0's `^0.1.42`
+# (via rcgen -> x509-parser -> der-parser) so `-Z minimal-versions` keeps
+# aws-smithy-types on 1.0.0 (MSRV 1.91.1) instead of jumping to 1.9.3 (1.94.1).
+num-integer = "0.1.44"
 
 [package.metadata.docs.rs]
 # Document every feature, including aws-iam and blocking.
